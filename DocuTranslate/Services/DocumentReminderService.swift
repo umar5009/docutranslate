@@ -66,7 +66,8 @@ final class DocumentReminderService: ObservableObject {
         stamp: Bool,
         includeDate: Bool,
         route: String?,
-        email: String
+        email: String,
+        replacing existingID: String? = nil
     ) async throws {
         guard fireAt.timeIntervalSinceNow > 30 else { throw ReminderScheduleError.past }
         guard !pages.isEmpty else { throw ReminderScheduleError.noPages }
@@ -91,11 +92,6 @@ final class DocumentReminderService: ObservableObject {
             pageFileNames: pageNames,
             documentText: documentText
         )
-        var all = load()
-        all.append(record)
-        save(all)
-        saved = all.map(Self.display)
-
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = notificationBody(sign: sign, stamp: stamp, includeDate: includeDate, route: route, note: note)
@@ -104,23 +100,49 @@ final class DocumentReminderService: ObservableObject {
         let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: fireAt)
         let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
         let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-        try await UNUserNotificationCenter.current().add(request)
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+        } catch {
+            deleteFiles(id: id, pageFileNames: pageNames, fileName: destination.lastPathComponent)
+            throw error
+        }
+
+        var all = load()
+        let previous = existingID.flatMap { oldID in all.first { $0.id == oldID } }
+        all.append(record)
+        if let existingID {
+            all.removeAll { $0.id == existingID }
+        }
+        save(all)
+        saved = all.map(Self.display)
+        if let previous {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [previous.id])
+            deleteFiles(previous)
+        }
     }
 
     func cancel(id: String) {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
         var all = load()
         if let record = all.first(where: { $0.id == id }) {
-            let folder = remindersDirectoryURL()
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(record.fileName))
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(record.id).appendingPathExtension("ready.pdf"))
-            for name in record.pageFileNames ?? [] {
-                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
-            }
+            deleteFiles(record)
         }
         all.removeAll { $0.id == id }
         save(all)
         saved = all.map(Self.display)
+    }
+
+    private func deleteFiles(_ record: StoredReminder) {
+        deleteFiles(id: record.id, pageFileNames: record.pageFileNames ?? [], fileName: record.fileName)
+    }
+
+    private func deleteFiles(id: String, pageFileNames: [String], fileName: String) {
+        let folder = remindersDirectoryURL()
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(fileName))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(id).appendingPathExtension("ready.pdf"))
+        for name in pageFileNames {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
     }
 
     func beginDelivery(id: String) async {

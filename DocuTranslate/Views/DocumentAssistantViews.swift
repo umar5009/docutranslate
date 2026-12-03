@@ -73,7 +73,6 @@ struct DocumentSummarySheet: View {
     @State private var showSignEditor = false
     @State private var pending: PendingWork?
     @State private var editorDidApply = false
-    @State private var reminderDraft: ReminderDraft?
     @State private var pendingReminder: ReminderDraft?
     @State private var showReminderList = false
 
@@ -117,14 +116,8 @@ struct DocumentSummarySheet: View {
                 Task { await loadFirebaseIntro() }
             }
             .sheet(isPresented: $showReminderList) {
-                ReminderListScreen(suggestions: briefing.reminders) { item in
-                    openReminder(item)
-                }
-            }
-            .sheet(item: $reminderDraft) { draft in
-                ReminderScheduleSheet(draft: draft) { confirmed in
-                    reminderDraft = nil
-                    Task { await commitReminder(confirmed) }
+                ReminderListScreen(suggestions: briefing.reminders) { draft in
+                    await commitReminder(draft)
                 }
             }
             .sheet(isPresented: $showSignEditor, onDismiss: resumeAfterEditor) {
@@ -583,29 +576,20 @@ struct DocumentSummarySheet: View {
         }
     }
 
-    private func openReminder(_ item: DocumentReminder?) {
-        let parsed = item.flatMap { DocumentReminderService.parseWhen($0.when) }
-        let when = (parsed != nil && parsed! > Date().addingTimeInterval(60)) ? parsed! : Self.defaultReminderDate()
-        reminderDraft = ReminderDraft(
-            date: when,
-            action: Self.suggestedAction(for: item?.message ?? ""),
-            email: "",
-            note: item?.message ?? "Time to act on this document."
-        )
-    }
-
-    private func commitReminder(_ draft: ReminderDraft) async {
+    private func commitReminder(_ draft: ReminderDraft) async -> String? {
         if draft.action.needsSignature, savedSignature == nil {
             pendingReminder = draft
+            showReminderList = false
+            try? await Task.sleep(nanoseconds: 450_000_000)
             noticeTitle = "Signature needed"
             notice = "Save a signature in Sign & Stamp first. I will not invent one."
             reply("I need a signature you draw yourself. Tap Add signature. When you come back, I will set the reminder.")
-            return
+            return nil
         }
-        await scheduleReminder(draft)
+        return await scheduleReminder(draft)
     }
 
-    private func scheduleReminder(_ draft: ReminderDraft) async {
+    private func scheduleReminder(_ draft: ReminderDraft) async -> String? {
         let source = workingPages.isEmpty ? pages : workingPages
         preparing = true
         defer { preparing = false }
@@ -620,28 +604,15 @@ struct DocumentSummarySheet: View {
                 stamp: draft.action.stamps,
                 includeDate: draft.action.dates,
                 route: draft.action.route,
-                email: draft.email
+                email: draft.email,
+                replacing: draft.existingID
             )
             let formatted = draft.date.formatted(date: .abbreviated, time: .shortened)
             reply("Reminder set for \(formatted). At that time you get a notification, and the app opens the prepared document so you can send it.")
+            return nil
         } catch {
-            reply(error.localizedDescription)
+            return error.localizedDescription
         }
-    }
-
-    private static func defaultReminderDate() -> Date {
-        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
-        var parts = Calendar.current.dateComponents([.year, .month, .day], from: tomorrow)
-        parts.hour = 9
-        parts.minute = 0
-        return Calendar.current.date(from: parts) ?? tomorrow
-    }
-
-    private static func suggestedAction(for message: String) -> ReminderAction {
-        let lower = message.lowercased()
-        if lower.contains("pay") || lower.contains("send") { return .email }
-        if lower.contains("check in") || lower.contains("check-in") || lower.contains("travel") { return .whatsApp }
-        return .notify
     }
 
     private func continueWork(_ work: PendingWork, alreadyApplied: Bool, hasSignature: Bool) async {
@@ -983,6 +954,7 @@ private struct SendPreview: View {
 
 private struct ReminderDraft: Identifiable {
     let id = UUID()
+    var existingID: String?
     var date: Date
     var action: ReminderAction
     var email: String
@@ -1031,10 +1003,10 @@ private enum ReminderAction: String, CaseIterable, Identifiable {
 
 private struct ReminderListScreen: View {
     var suggestions: [DocumentReminder]
-    var onCreate: (DocumentReminder?) -> Void
+    var onSave: (ReminderDraft) async -> String?
     @ObservedObject private var store = DocumentReminderService.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var selected: SavedDocumentReminder?
+    @State private var editor: ReminderDraft?
 
     private var upcoming: [SavedDocumentReminder] {
         store.saved.sorted { $0.fireAt < $1.fireAt }
@@ -1051,20 +1023,25 @@ private struct ReminderListScreen: View {
                     } else {
                         ForEach(upcoming) { item in
                             Button {
-                                selected = item
+                                editor = draft(from: item)
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.fireAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(.primary)
-                                    Text(item.title)
-                                        .font(.subheadline)
-                                        .foregroundColor(.primary)
-                                    Text(item.action)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(item.fireAt.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Text(item.title)
+                                            .font(.subheadline)
+                                            .foregroundColor(.primary)
+                                        Text(item.action)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "pencil")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.blue)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.vertical, 4)
                             }
                         }
@@ -1084,7 +1061,7 @@ private struct ReminderListScreen: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Button("Add this reminder") { onCreate(item) }
+                                Button("Add this reminder") { editor = draft(from: item) }
                                     .font(.caption.weight(.semibold))
                             }
                             .padding(.vertical, 4)
@@ -1100,41 +1077,81 @@ private struct ReminderListScreen: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        onCreate(suggestions.first)
+                        editor = draft(from: suggestions.first)
                     } label: {
                         Image(systemName: "plus")
                     }
                     .accessibilityLabel("Add a reminder")
                 }
             }
-            .navigationDestination(item: $selected) { item in
-                reminderDetail(item)
-            }
         }
         .presentationDetents([.medium, .large])
-    }
-
-    private func reminderDetail(_ item: SavedDocumentReminder) -> some View {
-        List {
-            LabeledContent("When", value: item.fireAt.formatted(date: .complete, time: .shortened))
-            LabeledContent("Document", value: item.title)
-            LabeledContent("Action", value: item.action)
-            if item.route == "email", !item.email.isEmpty {
-                LabeledContent("Email", value: item.email)
-            }
-            Section("What it is for") {
-                Text(item.note)
+        .sheet(item: $editor) { draft in
+            ReminderScheduleSheet(draft: draft) { confirmed in
+                await onSave(confirmed)
+            } onSaved: {
+                editor = nil
             }
         }
-        .navigationTitle("Reminder")
-        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func draft(from item: DocumentReminder?) -> ReminderDraft {
+        let parsed = item.flatMap { DocumentReminderService.parseWhen($0.when) }
+        let when = (parsed != nil && parsed! > Date().addingTimeInterval(60)) ? parsed! : Self.defaultDate()
+        return ReminderDraft(
+            date: when,
+            action: Self.suggestedAction(item?.message ?? ""),
+            email: "",
+            note: item?.message ?? "Time to act on this document."
+        )
+    }
+
+    private func draft(from item: SavedDocumentReminder) -> ReminderDraft {
+        let when = item.fireAt > Date().addingTimeInterval(60) ? item.fireAt : Self.defaultDate()
+        return ReminderDraft(
+            existingID: item.id,
+            date: when,
+            action: Self.action(for: item),
+            email: item.email,
+            note: item.note
+        )
+    }
+
+    private static func defaultDate() -> Date {
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        var parts = Calendar.current.dateComponents([.year, .month, .day], from: tomorrow)
+        parts.hour = 9
+        parts.minute = 0
+        return Calendar.current.date(from: parts) ?? tomorrow
+    }
+
+    private static func suggestedAction(_ message: String) -> ReminderAction {
+        let lower = message.lowercased()
+        if lower.contains("pay") || lower.contains("send") { return .email }
+        if lower.contains("check in") || lower.contains("check-in") || lower.contains("travel") { return .whatsApp }
+        return .notify
+    }
+
+    private static func action(for item: SavedDocumentReminder) -> ReminderAction {
+        switch item.route {
+        case "whatsapp": return .whatsApp
+        case "email": return .email
+        default:
+            if item.sign && item.stamp && item.includeDate { return .signStamp }
+            if item.sign { return .sign }
+            if item.stamp { return .stamp }
+            return .notify
+        }
     }
 }
 
 private struct ReminderScheduleSheet: View {
     @State var draft: ReminderDraft
-    var onConfirm: (ReminderDraft) -> Void
+    var onConfirm: (ReminderDraft) async -> String?
+    var onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var errorText: String?
+    @State private var saving = false
 
     var body: some View {
         NavigationStack {
@@ -1151,22 +1168,37 @@ private struct ReminderScheduleSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
-                Text(draft.note)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                TextField("Note", text: $draft.note, axis: .vertical)
+                if let errorText {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                }
                 Text("You get a notification at this time. The app then opens WhatsApp or Mail with the prepared file. You still confirm the send there.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
-            .navigationTitle("Reminder")
+            .navigationTitle(draft.existingID == nil ? "Add reminder" : "Edit reminder")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Set") { onConfirm(draft) }
-                        .font(.headline)
+                    Button(draft.existingID == nil ? "Add" : "Save") {
+                        saving = true
+                        Task {
+                            let failure = await onConfirm(draft)
+                            saving = false
+                            if let failure {
+                                errorText = failure
+                            } else {
+                                onSaved()
+                            }
+                        }
+                    }
+                    .font(.headline)
+                    .disabled(saving)
                 }
             }
         }
