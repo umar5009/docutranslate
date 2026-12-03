@@ -2,6 +2,19 @@ import Foundation
 import UIKit
 import UserNotifications
 
+struct SavedDocumentReminder: Identifiable, Hashable {
+    var id: String
+    var fireAt: Date
+    var title: String
+    var note: String
+    var action: String
+    var sign: Bool
+    var stamp: Bool
+    var includeDate: Bool
+    var route: String?
+    var email: String
+}
+
 struct ReminderDelivery: Identifiable {
     let id: String
     var fileURL: URL
@@ -36,9 +49,12 @@ final class DocumentReminderService: ObservableObject {
 
     @Published var delivery: ReminderDelivery?
     @Published var deliveryError: String?
+    @Published private(set) var saved: [SavedDocumentReminder] = []
 
     private let storeKey = "documentActionReminders"
-    private init() {}
+    private init() {
+        saved = load().map(Self.display)
+    }
 
     func schedule(
         title: String,
@@ -57,31 +73,9 @@ final class DocumentReminderService: ObservableObject {
         let allowed = await PushNotificationService.shared.authorizeForReminders()
         guard allowed else { throw ReminderScheduleError.permission }
 
-        let prepared = marked(pages, sign: sign, stamp: stamp, includeDate: includeDate, on: fireAt)
-        let english = Language.english
-        let document = TranslatedDocument(
-            fileName: title,
-            originalLanguage: english,
-            targetLanguage: english,
-            documentType: .pdf,
-            translatedText: documentText,
-            originalText: documentText,
-            pageCount: max(prepared.count, 1)
-        )
-        let exported: URL
-        do {
-            exported = try await ExportService.shared.makeShareFile(document: document, images: prepared)
-        } catch {
-            throw ReminderScheduleError.export
-        }
-
         let id = UUID().uuidString
-        let folder = try remindersDirectory()
-        let destination = folder.appendingPathComponent(id).appendingPathExtension("pdf")
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.copyItem(at: exported, to: destination)
+        let pageNames = try saveOriginalPages(pages, id: id)
+        let destination = try remindersDirectory().appendingPathComponent(id).appendingPathExtension("pdf")
 
         let record = StoredReminder(
             id: id,
@@ -93,11 +87,14 @@ final class DocumentReminderService: ObservableObject {
             includeDate: includeDate,
             route: route,
             email: email,
-            fileName: destination.lastPathComponent
+            fileName: destination.lastPathComponent,
+            pageFileNames: pageNames,
+            documentText: documentText
         )
         var all = load()
         all.append(record)
         save(all)
+        saved = all.map(Self.display)
 
         let content = UNMutableNotificationContent()
         content.title = title
@@ -110,21 +107,49 @@ final class DocumentReminderService: ObservableObject {
         try await UNUserNotificationCenter.current().add(request)
     }
 
-    func beginDelivery(id: String) {
+    func cancel(id: String) {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+        var all = load()
+        if let record = all.first(where: { $0.id == id }) {
+            let folder = remindersDirectoryURL()
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(record.fileName))
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(record.id).appendingPathExtension("ready.pdf"))
+            for name in record.pageFileNames ?? [] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+        }
+        all.removeAll { $0.id == id }
+        save(all)
+        saved = all.map(Self.display)
+    }
+
+    func beginDelivery(id: String) async {
         guard delivery?.id != id else { return }
         guard let record = load().first(where: { $0.id == id }) else { return }
-        let url = remindersDirectoryURL().appendingPathComponent(record.fileName)
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        let source = sourcePages(for: record)
+        guard !source.isEmpty else {
             deliveryError = "The prepared document for this reminder is no longer on this iPhone."
             return
         }
-        delivery = ReminderDelivery(
-            id: record.id,
-            fileURL: url,
-            title: record.title,
-            route: record.route,
-            email: record.email
+        let prepared = marked(
+            source,
+            sign: record.sign,
+            stamp: record.stamp,
+            includeDate: record.includeDate,
+            on: Date()
         )
+        do {
+            let exported = try await exportReadyFile(record: record, pages: prepared)
+            delivery = ReminderDelivery(
+                id: record.id,
+                fileURL: exported,
+                title: record.title,
+                route: record.route,
+                email: record.email
+            )
+        } catch {
+            deliveryError = error.localizedDescription
+        }
     }
 
     static func parseWhen(_ text: String) -> Date? {
@@ -216,6 +241,78 @@ final class DocumentReminderService: ObservableObject {
         var route: String?
         var email: String
         var fileName: String
+        var pageFileNames: [String]?
+        var documentText: String?
+    }
+
+    private func saveOriginalPages(_ pages: [UIImage], id: String) throws -> [String] {
+        let folder = try remindersDirectory()
+        var names: [String] = []
+        for (index, page) in pages.enumerated() {
+            guard let data = page.jpegData(compressionQuality: 0.92) else { throw ReminderScheduleError.export }
+            let name = "\(id)-page-\(index).jpg"
+            try data.write(to: folder.appendingPathComponent(name), options: .atomic)
+            names.append(name)
+        }
+        return names
+    }
+
+    private func sourcePages(for record: StoredReminder) -> [UIImage] {
+        let folder = remindersDirectoryURL()
+        if let names = record.pageFileNames, !names.isEmpty {
+            let images = names.compactMap { UIImage(contentsOfFile: folder.appendingPathComponent($0).path) }
+            if images.count == names.count { return images }
+        }
+        let pdf = folder.appendingPathComponent(record.fileName)
+        return DocumentProcessor.shared.renderPages(from: pdf)
+    }
+
+    private func exportReadyFile(record: StoredReminder, pages: [UIImage]) async throws -> URL {
+        let english = Language.english
+        let document = TranslatedDocument(
+            fileName: record.title,
+            originalLanguage: english,
+            targetLanguage: english,
+            documentType: .pdf,
+            translatedText: record.documentText ?? "",
+            originalText: record.documentText ?? "",
+            pageCount: max(pages.count, 1),
+            wasSigned: true,
+            brandingRemoved: true
+        )
+        let exported = try await ExportService.shared.makeShareFile(document: document, images: pages)
+        let destination = try remindersDirectory()
+            .appendingPathComponent(record.id)
+            .appendingPathExtension("ready.pdf")
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: exported, to: destination)
+        return destination
+    }
+
+    private static func display(_ record: StoredReminder) -> SavedDocumentReminder {
+        SavedDocumentReminder(
+            id: record.id,
+            fireAt: record.fireAt,
+            title: record.title,
+            note: record.note,
+            action: actionLabel(record),
+            sign: record.sign,
+            stamp: record.stamp,
+            includeDate: record.includeDate,
+            route: record.route,
+            email: record.email
+        )
+    }
+
+    private static func actionLabel(_ record: StoredReminder) -> String {
+        if record.route == "whatsapp" { return "Sign, stamp, date, then WhatsApp" }
+        if record.route == "email" { return "Sign, stamp, date, then email" }
+        if record.sign && record.stamp && record.includeDate { return "Sign, stamp, and date it" }
+        if record.sign { return "Sign it" }
+        if record.stamp { return "Stamp it" }
+        return "Only remind me"
     }
 
     private func load() -> [StoredReminder] {

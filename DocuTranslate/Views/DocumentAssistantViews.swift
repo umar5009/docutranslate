@@ -75,6 +75,7 @@ struct DocumentSummarySheet: View {
     @State private var editorDidApply = false
     @State private var reminderDraft: ReminderDraft?
     @State private var pendingReminder: ReminderDraft?
+    @State private var showReminderList = false
 
     var body: some View {
         NavigationStack {
@@ -114,6 +115,11 @@ struct DocumentSummarySheet: View {
                 guard !didRequestIntro else { return }
                 didRequestIntro = true
                 Task { await loadFirebaseIntro() }
+            }
+            .sheet(isPresented: $showReminderList) {
+                ReminderListScreen(suggestions: briefing.reminders) { item in
+                    openReminder(item)
+                }
             }
             .sheet(item: $reminderDraft) { draft in
                 ReminderScheduleSheet(draft: draft) { confirmed in
@@ -239,9 +245,9 @@ struct DocumentSummarySheet: View {
                                 .font(.subheadline)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button {
-                                openReminder(item)
+                                showReminderList = true
                             } label: {
-                                Label("Set a reminder", systemImage: "bell.badge")
+                                Label("Reminders", systemImage: "bell.badge")
                                     .font(.caption.weight(.semibold))
                             }
                         }
@@ -320,8 +326,8 @@ struct DocumentSummarySheet: View {
             actionButton("envelope", "Send by email", "You choose who receives it") {
                 Task { await perform(.send(route: .email, sign: false, stamp: false, date: false)) }
             }
-            actionButton("bell", "Set a reminder", "Alerts you, then signs, stamps, or sends") {
-                openReminder(briefing.reminders.first)
+            actionButton("bell", "Reminders", "The dates you set, in one list") {
+                showReminderList = true
             }
         }
         .padding(16)
@@ -451,8 +457,8 @@ struct DocumentSummarySheet: View {
         draft = ""
         messages.append(AssistantMessage(role: .user, text: question))
         if question.lowercased().contains("remind") {
-            openReminder(briefing.reminders.first)
-            reply("Pick the date, time, and what should happen then. I will notify you and open the prepared document.")
+            showReminderList = true
+            reply("Your reminders are listed together. Add another from that screen if you need one.")
             return
         }
         if let work = pendingWork(for: question) {
@@ -1020,6 +1026,108 @@ private enum ReminderAction: String, CaseIterable, Identifiable {
         case .email: return "email"
         default: return nil
         }
+    }
+}
+
+private struct ReminderListScreen: View {
+    var suggestions: [DocumentReminder]
+    var onCreate: (DocumentReminder?) -> Void
+    @ObservedObject private var store = DocumentReminderService.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: SavedDocumentReminder?
+
+    private var upcoming: [SavedDocumentReminder] {
+        store.saved.sorted { $0.fireAt < $1.fireAt }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Reminders you set") {
+                    if upcoming.isEmpty {
+                        Text("None yet. Add one from a date below, or with the plus button.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(upcoming) { item in
+                            Button {
+                                selected = item
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.fireAt.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Text(item.title)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                    Text(item.action)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        .onDelete { offsets in
+                            let ids = offsets.map { upcoming[$0].id }
+                            ids.forEach { store.cancel(id: $0) }
+                        }
+                    }
+                }
+                if !suggestions.isEmpty {
+                    Section("Dates in this document") {
+                        ForEach(suggestions) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(item.when)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(item.message)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button("Add this reminder") { onCreate(item) }
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Reminders")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        onCreate(suggestions.first)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add a reminder")
+                }
+            }
+            .navigationDestination(item: $selected) { item in
+                reminderDetail(item)
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func reminderDetail(_ item: SavedDocumentReminder) -> some View {
+        List {
+            LabeledContent("When", value: item.fireAt.formatted(date: .complete, time: .shortened))
+            LabeledContent("Document", value: item.title)
+            LabeledContent("Action", value: item.action)
+            if item.route == "email", !item.email.isEmpty {
+                LabeledContent("Email", value: item.email)
+            }
+            Section("What it is for") {
+                Text(item.note)
+            }
+        }
+        .navigationTitle("Reminder")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

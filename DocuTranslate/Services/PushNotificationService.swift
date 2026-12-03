@@ -130,7 +130,7 @@ extension PushNotificationService: UNUserNotificationCenterDelegate {
         ])
         if let id = notification.request.content.userInfo["reminderID"] as? String {
             Task { @MainActor in
-                DocumentReminderService.shared.beginDelivery(id: id)
+                await DocumentReminderService.shared.beginDelivery(id: id)
             }
         }
         completionHandler([.banner, .sound, .badge])
@@ -148,7 +148,7 @@ extension PushNotificationService: UNUserNotificationCenterDelegate {
         ])
         if let id = userInfo["reminderID"] as? String {
             Task { @MainActor in
-                DocumentReminderService.shared.beginDelivery(id: id)
+                await DocumentReminderService.shared.beginDelivery(id: id)
             }
         } else if userInfo["tab"] as? String == "history" {
             DispatchQueue.main.async {
