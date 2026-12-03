@@ -1,0 +1,881 @@
+import Foundation
+import UIKit
+
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+
+enum DocumentSensitivity: String {
+    case ordinary
+    case legal
+    case secure
+    case legalAndSecure
+
+    var title: String {
+        switch self {
+        case .ordinary: return "Document"
+        case .legal: return "Legal document"
+        case .secure: return "Sensitive document"
+        case .legalAndSecure: return "Legal and sensitive"
+        }
+    }
+
+    var needsCaution: Bool { self != .ordinary }
+
+    func union(_ other: DocumentSensitivity) -> DocumentSensitivity {
+        switch (self, other) {
+        case (.legalAndSecure, _), (_, .legalAndSecure): return .legalAndSecure
+        case (.legal, .secure), (.secure, .legal): return .legalAndSecure
+        case (.legal, _), (_, .legal): return .legal
+        case (.secure, _), (_, .secure): return .secure
+        default: return .ordinary
+        }
+    }
+}
+
+enum DocumentActionPurpose {
+    case sign
+    case send
+
+    var title: String {
+        switch self {
+        case .sign: return "Read this before you sign"
+        case .send: return "Read this before you send"
+        }
+    }
+
+    var continueTitle: String {
+        switch self {
+        case .sign: return "I understand. Continue to sign"
+        case .send: return "I understand. Continue to send"
+        }
+    }
+}
+
+struct DocumentBriefing: Identifiable {
+    let id = UUID()
+    var title: String
+    var summary: String
+    var highlights: [String] = []
+    var sensitivity: DocumentSensitivity
+    var actions: [String]
+    var cautions: [String]
+    var pageNote: String?
+
+    var needsCaution: Bool { sensitivity.needsCaution }
+}
+
+enum ImportIntent {
+    case edit
+    case summarize
+}
+
+struct PendingDocumentCaution: Identifiable {
+    let id = UUID()
+    var briefing: DocumentBriefing
+    var purpose: DocumentActionPurpose
+    var proceed: () -> Void
+}
+
+enum DocumentActionGuard {
+    @MainActor
+    static func confirm(
+        purpose: DocumentActionPurpose,
+        fileName: String,
+        text: String,
+        images: [UIImage],
+        confidential: Bool,
+        setReading: @escaping (Bool) -> Void,
+        setCaution: @escaping (PendingDocumentCaution?) -> Void,
+        proceed: @escaping () -> Void
+    ) {
+        Task {
+            setReading(true)
+            let briefing = await DocumentBriefingService.shared.briefForAction(
+                fileName: fileName,
+                text: text,
+                images: images,
+                confidential: confidential
+            )
+            setReading(false)
+            if briefing.needsCaution {
+                setCaution(PendingDocumentCaution(briefing: briefing, purpose: purpose, proceed: proceed))
+            } else {
+                proceed()
+            }
+        }
+    }
+}
+
+class DocumentBriefingService {
+    static let shared = DocumentBriefingService()
+    private init() {}
+
+    private let strongLegal = [
+        "non-disclosure", "nondisclosure", "non disclosure", "power of attorney",
+        "hereby", "whereas", "indemnif", "arbitration", "governing law",
+        "plaintiff", "defendant", "notary", "affidavit", "lease agreement",
+        "rental agreement", "this agreement", "this contract", "terms and conditions",
+        "waiver of", "in witness whereof", "jurisdiction", "promissory note"
+    ]
+
+    private let weakLegal = [
+        "agreement", "contract", "tenant", "landlord", "mortgage", "liability",
+        "undersigned", "witness", "clause", "attorney", "statute", "settlement",
+        "deed", "subpoena", "lawsuit", "addendum", "amendment"
+    ]
+
+    private let strongSecure = [
+        "social security", "passport", "bank account", "routing number",
+        "account number", "confidential", "hipaa", "attorney-client",
+        "privileged", "do not distribute", "classified", "medical record",
+        "date of birth", "driver's license", "drivers license", "credit card",
+        "password", "tax identification", "national id", "ssn"
+    ]
+
+    private let weakSecure = [
+        "restricted", "diagnosis", "patient", "salary", "private and"
+    ]
+
+    func briefForAction(
+        fileName: String,
+        text: String,
+        images: [UIImage],
+        confidential: Bool
+    ) async -> DocumentBriefing {
+        let (source, pageNote) = await readableText(text: text, images: images)
+        return brief(text: source, fileName: fileName, confidential: confidential, pageNote: pageNote)
+    }
+
+    func prepare(
+        fileName: String,
+        text: String,
+        images: [UIImage],
+        confidential: Bool
+    ) async -> DocumentBriefing {
+        let (source, pageNote) = await readableText(text: text, images: images)
+        let local = brief(text: source, fileName: fileName, confidential: confidential, pageNote: pageNote)
+        guard source.count >= 80 else { return local }
+
+        if let refined = await refineWithFirebase(text: source, fileName: fileName, base: local) {
+            return refined
+        }
+        if #available(iOS 26.0, *) {
+            if let refined = await refineWithAppleIntelligence(text: source, fileName: fileName, base: local) {
+                return refined
+            }
+        }
+        return local
+    }
+
+    private func readableText(
+        text: String,
+        images: [UIImage],
+        pageLimit: Int = 6
+    ) async -> (String, String?) {
+        var source = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard source.count < 40, !images.isEmpty else { return (source, nil) }
+        let limit = min(images.count, pageLimit)
+        var pages: [String] = []
+        for image in images.prefix(limit) {
+            let page = (try? await DocumentProcessor.shared.extractText(from: image)) ?? ""
+            pages.append(page)
+        }
+        source = pages.joined(separator: "\n")
+        let note = images.count > limit ? "This summary uses the first \(limit) of \(images.count) pages." : nil
+        return (source, note)
+    }
+
+    func brief(
+        text: String,
+        fileName: String,
+        confidential: Bool,
+        pageNote: String? = nil
+    ) -> DocumentBriefing {
+        let cleaned = normalize(text)
+        let lowered = cleaned.lowercased()
+        let name = fileName.lowercased()
+        var sensitivity = classify(text: lowered, fileName: name)
+        if confidential {
+            sensitivity = sensitivity.union(.secure)
+        }
+
+        let readable = cleaned.filter { !$0.isWhitespace }.count
+        var title = inferTitle(text: lowered, fileName: fileName, sensitivity: sensitivity)
+        if isResume(lowered) { title = "Resume" }
+        let writeup = explain(
+            raw: text,
+            cleaned: cleaned,
+            title: title,
+            sensitivity: sensitivity,
+            readable: readable
+        )
+        let summary = redact(writeup.summary)
+        let highlights = writeup.highlights.map { redact($0) }
+
+        var briefing = DocumentBriefing(
+            title: title,
+            summary: summary,
+            highlights: highlights,
+            sensitivity: sensitivity,
+            actions: actions(for: sensitivity),
+            cautions: cautions(for: sensitivity, text: lowered, readable: readable),
+            pageNote: pageNote
+        )
+        if readable < 80, sensitivity.needsCaution {
+            briefing.summary = "Only a little of this document could be read. Look at every page yourself before you sign or send it."
+        }
+        return briefing
+    }
+
+    // MARK: - Classification
+
+    private func classify(text: String, fileName: String) -> DocumentSensitivity {
+        let legal = hit(strongLegal, in: text, fileName: fileName, strong: true)
+            || hit(weakLegal, in: text, fileName: fileName, strong: false)
+        let secure = hit(strongSecure, in: text, fileName: fileName, strong: true)
+            || hit(weakSecure, in: text, fileName: fileName, strong: false)
+            || text.range(of: #"\b\d{3}-\d{2}-\d{4}\b"#, options: .regularExpression) != nil
+        switch (legal, secure) {
+        case (true, true): return .legalAndSecure
+        case (true, false): return .legal
+        case (false, true): return .secure
+        case (false, false): return .ordinary
+        }
+    }
+
+    private func hit(_ phrases: [String], in text: String, fileName: String, strong: Bool) -> Bool {
+        let textHits = phrases.filter { text.contains($0) }.count
+        let nameHits = phrases.filter { fileName.contains($0) }.count
+        if strong { return textHits + nameHits >= 1 }
+        return textHits >= 2 || nameHits >= 1
+    }
+
+    // MARK: - Summary
+
+    private func inferTitle(text: String, fileName: String, sensitivity: DocumentSensitivity) -> String {
+        let labels: [(String, String)] = [
+            ("non-disclosure", "Non-disclosure agreement"),
+            ("nondisclosure", "Non-disclosure agreement"),
+            ("power of attorney", "Power of attorney"),
+            ("lease agreement", "Lease agreement"),
+            ("rental agreement", "Rental agreement"),
+            ("employment agreement", "Employment agreement"),
+            ("offer letter", "Offer letter"),
+            ("promissory note", "Promissory note"),
+            ("bank statement", "Bank statement"),
+            ("passport", "Passport"),
+            ("medical", "Medical document"),
+            ("invoice", "Invoice"),
+            ("insurance", "Insurance document"),
+            ("mortgage", "Mortgage document"),
+            ("w-2", "Tax form"),
+            ("1099", "Tax form"),
+            ("terms and conditions", "Terms and conditions"),
+            ("privacy policy", "Privacy policy"),
+            ("affidavit", "Affidavit"),
+            ("subpoena", "Subpoena"),
+            ("curriculum vitae", "Resume"),
+            ("resume", "Resume"),
+            ("résumé", "Resume")
+        ]
+        if let match = labels.first(where: { text.contains($0.0) || fileName.lowercased().contains($0.0) }) {
+            return match.1
+        }
+        let cleanedName = fileName
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+        let generic = ["scanned document", "signed document", "photo", "photos", "document", "converted document"]
+        if !cleanedName.isEmpty, !generic.contains(cleanedName.lowercased()), cleanedName.count > 2 {
+            return cleanedName
+        }
+        switch sensitivity {
+        case .legal, .legalAndSecure: return "Legal document"
+        case .secure: return "Sensitive document"
+        case .ordinary: return "Scanned document"
+        }
+    }
+
+    private func explain(
+        raw: String,
+        cleaned: String,
+        title: String,
+        sensitivity: DocumentSensitivity,
+        readable: Int
+    ) -> (summary: String, highlights: [String]) {
+        guard readable >= 40 else {
+            return (
+                "Not enough text could be read to explain this document. Use a clearer photo, or the Text Boost filter, and try again.",
+                []
+            )
+        }
+        if isResume(cleaned.lowercased()) {
+            return explainResume(cleaned)
+        }
+        return explainGeneral(raw: raw, cleaned: cleaned, title: title, sensitivity: sensitivity)
+    }
+
+    private func isResume(_ lower: String) -> Bool {
+        let markers = ["curriculum vitae", "résumé", "resume", "github", "linkedin", "portfolio", "work experience", "education", "skills"]
+        let hits = markers.filter { lower.contains($0) }.count
+        let hasRole = ["engineer", "developer", "architect", "manager", "designer"].contains { lower.contains($0) }
+        return hits >= 2 || (hits >= 1 && hasRole && lower.contains("experience"))
+    }
+
+    private func explainResume(_ text: String) -> (summary: String, highlights: [String]) {
+        let lower = text.lowercased()
+        var sentences: [String] = []
+        var highlights: [String] = []
+
+        if let name = personName(in: text) {
+            sentences.append("This is a resume for \(name).")
+        } else {
+            sentences.append("This is a resume.")
+        }
+
+        let roles = listedRoles(in: text)
+        if !roles.isEmpty {
+            sentences.append("The roles written on it are \(joined(roles)).")
+            highlights.append(contentsOf: roles.map { "Role: \($0)" })
+        }
+
+        if let place = capture(after: "based in ", in: text, max: 40) {
+            sentences.append("It says they are based in \(place).")
+            highlights.append("Based in \(place)")
+        }
+
+        if let years = text.range(of: #"\d+\+?\s+years"#, options: .regularExpression) {
+            let value = String(text[years])
+            sentences.append("Experience listed: \(value).")
+            highlights.append(value.prefix(1).uppercased() + value.dropFirst() + " of experience")
+        }
+
+        var options: [String] = []
+        if lower.contains("relocation") { options.append("relocation") }
+        for option in ["on-site", "hybrid", "remote"] where lower.contains(option) {
+            options.append(option)
+        }
+        if !options.isEmpty {
+            let line = "Open to \(joined(options))"
+            sentences.append(line + ".")
+            highlights.append(line)
+        }
+
+        if let led = sentence(startingWith: "led ", in: text) {
+            sentences.append(led)
+            highlights.append(led)
+        }
+        if let skills = capture(after: "strong in ", in: text, max: 140) {
+            sentences.append("Skills mentioned: \(skills).")
+            highlights.append("Skills: \(skills)")
+        }
+
+        if sentences.count == 1, let extra = firstRealSentence(in: text) {
+            sentences.append(extra)
+        }
+        return (sentences.joined(separator: " "), Array(highlights.prefix(6)))
+    }
+
+    private func explainGeneral(
+        raw: String,
+        cleaned: String,
+        title: String,
+        sensitivity: DocumentSensitivity
+    ) -> (summary: String, highlights: [String]) {
+        let lead: String
+        switch sensitivity {
+        case .legal:
+            lead = "This reads as a \(title.lowercased())."
+        case .secure:
+            lead = "This looks like a private document (\(title.lowercased()))."
+        case .legalAndSecure:
+            lead = "This reads as a \(title.lowercased()) and it contains private details."
+        case .ordinary:
+            lead = "This \(title.lowercased()) covers the following."
+        }
+        let pieces = detailPieces(in: raw.isEmpty ? cleaned : raw)
+        let body = pieces.prefix(3).map { $0.hasSuffix(".") ? $0 : $0 + "." }.joined(separator: " ")
+        let summary = body.isEmpty
+            ? lead + " The pages are hard to read as complete sentences. Review them before you act on them."
+            : lead + " " + body
+        let highlights = pieces.dropFirst().prefix(5).map { String($0.prefix(180)) }
+        return (summary, Array(highlights))
+    }
+
+    private func detailPieces(in text: String) -> [String] {
+        let broken = text
+            .components(separatedBy: CharacterSet(charactersIn: ".\n|"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { piece in
+                piece.count >= 28 && piece.filter(\.isLetter).count > 16
+            }
+        var unique: [String] = []
+        for piece in broken where !unique.contains(where: { $0.caseInsensitiveCompare(piece) == .orderedSame }) {
+            unique.append(piece)
+            if unique.count == 8 { break }
+        }
+        return unique
+    }
+
+    private func personName(in text: String) -> String? {
+        let head = text.components(separatedBy: "|").first ?? text
+        let stop: Set<String> = [
+            "senior", "lead", "junior", "principal", "staff", "head", "chief",
+            "ios", "android", "engineer", "developer", "architect", "manager",
+            "designer", "director", "consultant", "analyst", "mobile", "profile"
+        ]
+        var names: [String] = []
+        for raw in head.split(separator: " ") {
+            let word = String(raw).trimmingCharacters(in: .punctuationCharacters)
+            if word.isEmpty { continue }
+            if stop.contains(word.lowercased()) { break }
+            guard let first = word.first, first.isUppercase else { break }
+            guard word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "-" }) else { break }
+            names.append(word)
+            if names.count == 4 { break }
+        }
+        guard names.count >= 2 else { return nil }
+        return names.joined(separator: " ")
+    }
+
+    private func listedRoles(in text: String) -> [String] {
+        let hints = ["engineer", "developer", "architect", "manager", "designer", "director"]
+        var roles: [String] = []
+        for chunk in text.components(separatedBy: "|") {
+            var part = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = part.lowercased()
+            guard hints.contains(where: { lower.contains($0) }) else { continue }
+            if let range = lower.range(of: "portfolio") {
+                part = String(part[..<range.lowerBound])
+            }
+            part = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard part.count >= 4, part.count < 48 else { continue }
+            if !roles.contains(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) {
+                roles.append(part)
+            }
+        }
+        return Array(roles.prefix(4))
+    }
+
+    private func capture(after needle: String, in text: String, max: Int) -> String? {
+        guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
+        let rest = text[range.upperBound...]
+        let end = rest.firstIndex(where: { $0 == "|" || $0 == "." || $0 == "\n" }) ?? rest.endIndex
+        var value = String(rest[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.count > max { value = String(value.prefix(max)) }
+        guard value.count >= 2 else { return nil }
+        return value
+    }
+
+    private func sentence(startingWith needle: String, in text: String) -> String? {
+        guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
+        let rest = text[range.lowerBound...]
+        let end = rest.firstIndex(of: ".") ?? rest.endIndex
+        var value = String(rest[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.count >= 12, value.count < 200 else { return nil }
+        if let first = value.first {
+            value.replaceSubrange(value.startIndex...value.startIndex, with: String(first).uppercased())
+        }
+        return value
+    }
+
+    private func firstRealSentence(in text: String) -> String? {
+        detailPieces(in: text).first.map { $0.hasSuffix(".") ? $0 : $0 + "." }
+    }
+
+    private func joined(_ items: [String]) -> String {
+        switch items.count {
+        case 0: return ""
+        case 1: return items[0]
+        case 2: return "\(items[0]) and \(items[1])"
+        default: return items.dropLast().joined(separator: ", ") + ", and " + items[items.count - 1]
+        }
+    }
+
+    func answer(
+        question: String,
+        documentText: String,
+        briefing: DocumentBriefing,
+        history: [String] = []
+    ) async -> String {
+        if let remote = await answerWithFirebase(
+            question: question,
+            documentText: documentText,
+            briefing: briefing,
+            history: history
+        ) {
+            return remote
+        }
+        let local = answerLocally(question: question, documentText: documentText, briefing: briefing)
+        guard documentText.count >= 40 else { return local }
+        if #available(iOS 26.0, *) {
+            if let refined = await answerWithAppleIntelligence(question: question, documentText: documentText, fallback: local) {
+                return refined
+            }
+        }
+        return local
+    }
+
+    /// Firebase reply only. Nil when the API is unavailable, so the screen can keep the local explanation.
+    func firebaseAnswer(
+        question: String,
+        documentText: String,
+        briefing: DocumentBriefing,
+        history: [String] = []
+    ) async -> String? {
+        await answerWithFirebase(
+            question: question,
+            documentText: documentText,
+            briefing: briefing,
+            history: history
+        )
+    }
+
+    private func answerWithFirebase(
+        question: String,
+        documentText: String,
+        briefing: DocumentBriefing,
+        history: [String]
+    ) async -> String? {
+        let prior = history.suffix(6).joined(separator: "\n")
+        let clipped = String(documentText.prefix(12000))
+        let prompt = """
+        Document title: \(briefing.title)
+        What the app already explained: \(briefing.summary)
+        Highlights: \(briefing.highlights.joined(separator: " | "))
+        Document text:
+        \(clipped.isEmpty ? "(No text could be read from the pages.)" : clipped)
+
+        Recent conversation:
+        \(prior.isEmpty ? "(none)" : prior)
+
+        User question: \(question)
+        """
+        guard let reply = await FirebaseDocumentAI.complete(user: prompt) else { return nil }
+        return redact(reply)
+    }
+
+    private func refineWithFirebase(text: String, fileName: String, base: DocumentBriefing) async -> DocumentBriefing? {
+        let clipped = String(text.prefix(12000))
+        let prompt = """
+        Explain this imported document for the person who just scanned or converted it.
+        File name: \(fileName)
+        Text:
+        \(clipped)
+
+        Return ONLY compact JSON with keys:
+        title (short document name),
+        summary (2 to 4 sentences explaining what it is and the important facts; do not paste the raw header),
+        highlights (up to 6 short factual bullets from the text).
+        Use only facts in the text.
+        """
+        guard let raw = await FirebaseDocumentAI.complete(user: prompt),
+              let parsed = parseAI(raw, base: base) else { return nil }
+        return parsed
+    }
+
+    private func answerLocally(question: String, documentText: String, briefing: DocumentBriefing) -> String {
+        let asked = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = asked.lowercased()
+        if lower.isEmpty { return "Ask me what the document says, who it is about, or what you should do next." }
+
+        if lower.contains("translat") {
+            return "Tell me the language and I will translate this document here."
+        }
+        if lower.contains("convert") || lower.contains("powerpoint") || lower.contains("pptx") || lower.contains("docx") || lower.contains("word") || lower.contains("pdf") {
+            return "Say the format you want, such as PDF or Word, and I will convert this document here."
+        }
+        if lower.contains("stamp") && !lower.contains("sign") {
+            return "Say stamp it and I will add the stamp on this screen."
+        }
+        if lower.contains("what should") || lower.contains("next") || lower.contains("whatsapp") || lower.contains("email") || lower.contains("sign") {
+            return "Tell me to sign it, stamp it, convert it, or send it on WhatsApp or email. I will do that here. Nothing is sent until you agree, and you can read the pages first."
+        }
+        if lower.contains("who") {
+            if let name = personName(in: documentText) {
+                return "The document names \(name). " + briefing.summary
+            }
+        }
+        if lower.contains("what is") || lower.contains("summar") || lower.contains("explain") || lower.contains("elaborate") || lower.contains("about") {
+            if briefing.highlights.isEmpty { return briefing.summary }
+            return briefing.summary + "\n\n" + briefing.highlights.map { "• \($0)" }.joined(separator: "\n")
+        }
+
+        let stops: Set<String> = ["what", "who", "where", "when", "does", "this", "that", "with", "from", "about", "have", "the", "and", "for"]
+        let words = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count > 3 && !stops.contains($0) }
+        let pieces = detailPieces(in: documentText)
+        let hits = pieces.filter { piece in
+            let hay = piece.lowercased()
+            return words.contains { hay.contains($0) }
+        }
+        if hits.isEmpty {
+            return "I don't see that in this document, so I won't guess. Ask about something that is written on the pages."
+        }
+        return "From the document: " + hits.prefix(3).joined(separator: " ")
+    }
+
+    private func oneSummary(from text: String, title: String, sensitivity: DocumentSensitivity, readable: Int) -> String {
+        guard readable >= 40 else {
+            return "Not enough text could be read to summarize this document. Use a clearer photo, or the Text Boost filter, and try again."
+        }
+        let picked = meaningfulSentences(in: text)
+        var body = picked.joined(separator: " ")
+        if body.count > 520 {
+            let end = body.index(body.startIndex, offsetBy: 520)
+            body = String(body[..<end])
+            if let space = body.lastIndex(of: " ") {
+                body = String(body[..<space])
+            }
+            body += "…"
+        }
+        let lead: String
+        switch sensitivity {
+        case .legal:
+            lead = "This reads as a \(title.lowercased()). "
+        case .secure:
+            lead = "This looks like a private document (\(title.lowercased())). "
+        case .legalAndSecure:
+            lead = "This reads as a \(title.lowercased()) and it contains private details. "
+        case .ordinary:
+            lead = ""
+        }
+        if body.isEmpty { return lead + "The pages are hard to read as continuous sentences. Review them before you act on them." }
+        return lead + body
+    }
+
+    private func meaningfulSentences(in text: String) -> [String] {
+        var sentences: [String] = []
+        text.enumerateSubstrings(in: text.startIndex..., options: [.bySentences, .localized]) { piece, _, _, _ in
+            guard let piece else { return }
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.keep(trimmed) { sentences.append(trimmed) }
+        }
+        if sentences.count >= 2 {
+            return Array(sentences.prefix(3))
+        }
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter(keep)
+        if !lines.isEmpty {
+            return [lines.prefix(4).joined(separator: " ")]
+        }
+        return Array(sentences.prefix(3))
+    }
+
+    private func keep(_ line: String) -> Bool {
+        guard line.count >= 18 else { return false }
+        let letters = line.filter(\.isLetter).count
+        guard letters > line.count / 3 else { return false }
+        let lower = line.lowercased()
+        if lower.hasPrefix("page ") || lower == "confidential" { return false }
+        return true
+    }
+
+    private func actions(for sensitivity: DocumentSensitivity) -> [String] {
+        switch sensitivity {
+        case .ordinary:
+            return []
+        case .legal:
+            return [
+                "Read who the parties are, the dates, and any amount you must pay or receive.",
+                "Check what you are agreeing to do, give, or give up.",
+                "Do not sign if a name, date, or blank line is wrong.",
+                "Keep a copy after you sign. If you are unsure, ask a qualified person before you send it."
+            ]
+        case .secure:
+            return [
+                "Confirm you know exactly who will receive this before you send it.",
+                "Cover account numbers, ID numbers, and other private details the other person does not need.",
+                "Do not forward it in a group chat or to someone who should not see it.",
+                "If you are keeping it in the app, you can lock it with Face ID when you save."
+            ]
+        case .legalAndSecure:
+            return [
+                "Read the parties, dates, amounts, and what you are agreeing to before you sign.",
+                "Do not sign while a name, date, or blank is wrong.",
+                "Send it only to the person who must receive it, and do not forward private numbers.",
+                "Keep a copy. If you are unsure what it requires, ask a qualified person first."
+            ]
+        }
+    }
+
+    private func cautions(for sensitivity: DocumentSensitivity, text: String, readable: Int) -> [String] {
+        guard sensitivity.needsCaution else { return [] }
+        var notes: [String] = []
+        if readable < 80 {
+            notes.append("The scan is incomplete. Missing lines can change what you are agreeing to.")
+        }
+        if text.contains("____") || (text.contains("signature") && text.contains("date")) {
+            notes.append("Look for blank date and signature lines and fill only the ones that are yours.")
+        }
+        if text.range(of: #"[$€£]\s?\d"#, options: .regularExpression) != nil || text.contains("amount") {
+            notes.append("Check every amount before you agree or pay.")
+        }
+        if sensitivity == .secure || sensitivity == .legalAndSecure {
+            notes.append("This is a reading aid. It does not replace your own review.")
+        } else {
+            notes.append("This is a reading aid, not legal advice.")
+        }
+        return Array(notes.prefix(3))
+    }
+
+    private func normalize(_ text: String) -> String {
+        let collapsed = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func redact(_ text: String) -> String {
+        var result = text
+        let patterns = [
+            #"\b\d{3}-\d{2}-\d{4}\b"#,
+            #"\b(?:\d[ -]?){13,19}\b"#
+        ]
+        for pattern in patterns {
+            result = result.replacingOccurrences(
+                of: pattern,
+                with: "[hidden number]",
+                options: .regularExpression
+            )
+        }
+        return result
+    }
+
+    // MARK: - Apple Intelligence
+
+    @available(iOS 26.0, *)
+    private func refineWithAppleIntelligence(
+        text: String,
+        fileName: String,
+        base: DocumentBriefing
+    ) async -> DocumentBriefing? {
+        #if canImport(FoundationModels)
+        do {
+            let clipped = String(text.prefix(7000))
+            let session = LanguageModelSession(instructions: """
+            You explain a document in plain language for the person who scanned it.
+            Return ONLY compact JSON with keys:
+            title (short document name),
+            summary (2 to 4 sentences explaining what the document is, who it concerns, and the important facts. Do not paste the raw header.),
+            highlights (up to 6 short factual bullets copied only from the text),
+            actions (up to 4 short steps the person should take before signing or sending),
+            cautions (up to 3 specific things to check),
+            kind (general, legal, secure, or legal_and_secure).
+            Use only facts present in the text. Do not invent parties, dates, or amounts.
+            Do not give legal advice. If the text is incomplete, say so in the summary.
+            Hide account numbers and ID numbers.
+            """)
+            let response = try await session.respond(to: """
+            File name: \(fileName)
+            Text:
+            \(clipped)
+            """)
+            guard let parsed = parseAI(String(describing: response), base: base) else { return nil }
+            return parsed
+        } catch {
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    private func parseAI(_ raw: String, base: DocumentBriefing) -> DocumentBriefing? {
+        guard let start = raw.firstIndex(of: "{"), let end = raw.lastIndex(of: "}"), start < end else { return nil }
+        let json = String(raw[start...end])
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+
+        var result = base
+        if let title = object["title"] as? String {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count >= 3, trimmed.count < 80 { result.title = trimmed }
+        }
+        if let summary = object["summary"] as? String {
+            let trimmed = redact(summary.trimmingCharacters(in: .whitespacesAndNewlines))
+            let pastedHeader = trimmed.components(separatedBy: "|").count > 3
+            if trimmed.count >= 40, !pastedHeader { result.summary = trimmed }
+        }
+        if let points = stringList(object["highlights"]) {
+            let cleaned = points.map { redact($0) }.filter { $0.count > 2 }
+            if !cleaned.isEmpty { result.highlights = Array(cleaned.prefix(6)) }
+        }
+        let aiKind = sensitivity(from: object["kind"] as? String)
+        result.sensitivity = base.sensitivity.union(aiKind)
+
+        if !base.needsCaution, let actions = stringList(object["actions"]), !actions.isEmpty {
+            result.actions = actions
+        }
+        if result.needsCaution, result.actions.isEmpty {
+            result.actions = self.actions(for: result.sensitivity)
+        }
+        if let extra = stringList(object["cautions"]) {
+            var notes = result.cautions
+            for item in extra where !notes.contains(item) && item.count > 8 {
+                notes.append(item)
+            }
+            result.cautions = Array(notes.prefix(4))
+        }
+        if result.needsCaution && result.cautions.isEmpty {
+            result.cautions = ["This is a reading aid, not legal advice."]
+        }
+        return result
+    }
+
+    @available(iOS 26.0, *)
+    private func answerWithAppleIntelligence(question: String, documentText: String, fallback: String) async -> String? {
+        #if canImport(FoundationModels)
+        do {
+            let clipped = String(documentText.prefix(6000))
+            let session = LanguageModelSession(instructions: """
+            You answer questions about one document for the person who scanned it.
+            Use only the document text. If the answer is not in the text, say you cannot see it and do not guess.
+            Write 2 to 5 sentences in plain language. Do not give legal advice.
+            Do not offer to send, sign, or share the document yourself.
+            """)
+            let response = try await session.respond(to: """
+            Document:
+            \(clipped)
+
+            Question: \(question)
+            """)
+            let content = String(describing: response).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard content.count >= 12, content.count < 1200 else { return nil }
+            return redact(content)
+        } catch {
+            return nil
+        }
+        #else
+        _ = fallback
+        return nil
+        #endif
+    }
+
+    private func sensitivity(from raw: String?) -> DocumentSensitivity {
+        switch raw?.lowercased() {
+        case "legal": return .legal
+        case "secure", "sensitive", "confidential": return .secure
+        case "legal_and_secure", "legal and secure", "both": return .legalAndSecure
+        default: return .ordinary
+        }
+    }
+
+    private func stringList(_ value: Any?) -> [String]? {
+        if let list = value as? [String] {
+            return list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        return nil
+    }
+}
+
+extension TranslatedDocument {
+    var briefingText: String {
+        let original = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let translated = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if original.isEmpty { return translated }
+        if translated.isEmpty || original == translated { return original }
+        return original
+    }
+
+    var isConfidential: Bool { requiresFaceID == true }
+}

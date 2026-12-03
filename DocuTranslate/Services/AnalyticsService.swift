@@ -6,6 +6,11 @@ import FirebaseCore
 #if canImport(FirebaseAnalytics)
 import FirebaseAnalytics
 #endif
+#if DEBUG
+#if canImport(FirebaseAppCheck)
+import FirebaseAppCheck
+#endif
+#endif
 
 enum AppAnalytics {
     static let eventPrefix = "docutranslate_"
@@ -19,10 +24,18 @@ enum AppAnalytics {
             #endif
             return
         }
+        #if DEBUG
+        #if canImport(FirebaseAppCheck)
+        AppCheck.setAppCheckProviderFactory(AppCheckDebugProviderFactory())
+        #endif
+        #endif
         #if canImport(FirebaseCore)
         if FirebaseApp.app() == nil {
             FirebaseApp.configure()
         }
+        #endif
+        #if DEBUG
+        printAppCheckDebugToken()
         #endif
         #if canImport(FirebaseAnalytics)
         Analytics.setAnalyticsCollectionEnabled(true)
@@ -30,6 +43,17 @@ enum AppAnalytics {
         isConfigured = true
         log("app_open")
     }
+
+    #if DEBUG
+    private static func printAppCheckDebugToken() {
+        #if canImport(FirebaseAppCheck)
+        guard let app = FirebaseApp.app(),
+              let provider = AppCheckDebugProvider(app: app) else { return }
+        let token = provider.currentDebugToken()
+        print("Firebase App Check debug token: \(token)")
+        #endif
+    }
+    #endif
 
     /// Logs a button tap. Event names are sent as `docutranslate_<name>`.
     static func tap(_ name: String, _ parameters: [String: Any] = [:]) {
