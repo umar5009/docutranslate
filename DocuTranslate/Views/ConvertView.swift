@@ -10,6 +10,11 @@ struct ConvertView: View {
     @State private var editorMode: DocumentEditorMode = .edit
     @State private var isExporting = false
     @State private var showPaywall = false
+    @State private var importIntent: ImportIntent?
+    @State private var summaryBriefing: DocumentBriefing?
+    @State private var summaryText = ""
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
 
     var body: some View {
         NavigationStack {
@@ -62,24 +67,26 @@ struct ConvertView: View {
                 }
             }
             .fullScreenCover(isPresented: $showDocumentEditor) {
-                if let doc = vm.processedDocument {
-                    DocumentEditorView(
-                        pages: ExportService.shared.imagesForSigning(doc, existing: vm.pages, preferExisting: true),
-                        pageIndex: 0,
-                        fileName: doc.fileName,
-                        initialMode: editorMode
-                    ) { edited in
-                        vm.pages = edited
-                        var updated = vm.processedDocument ?? doc
+                if !editorPages.isEmpty {
+                DocumentEditorView(
+                    pages: editorPages,
+                    pageIndex: 0,
+                    fileName: vm.processedDocument?.fileName ?? vm.selectedFileName ?? "Document",
+                    initialMode: editorMode
+                ) { edited in
+                    vm.pages = edited
+                    vm.pageCount = max(vm.pageCount, edited.count)
+                    if var updated = vm.processedDocument {
                         updated.wasEdited = true
                         updated.pageCount = max(updated.pageCount, edited.count)
                         vm.processedDocument = updated
                         appState.addDocument(updated, images: edited, signed: updated.wasSigned == true, confirmProtection: true)
                     }
                 }
+                }
             }
             .alert("Sign & Stamp?", isPresented: $showSignStampPrompt) {
-                Button("Sign / Stamp", action: AppAnalytics.action("convert_prompt_sign") { showSignStampEditor = true })
+                Button("Sign / Stamp", action: AppAnalytics.action("convert_prompt_sign") { confirmConvertSign() })
                 Button("Save", action: AppAnalytics.action("convert_prompt_save") {
                     Task { await exportConverted() }
                 })
@@ -113,6 +120,95 @@ struct ConvertView: View {
                     ExportingOverlay()
                 }
             }
+            .sheet(isPresented: $vm.showImportIntent, onDismiss: applyImportIntent) {
+                ImportIntentSheet(
+                    pageCount: max(vm.pages.count, vm.pageCount),
+                    fileName: vm.selectedFileName ?? "Document",
+                    onSelect: { importIntent = $0 }
+                )
+            }
+            .sheet(item: $summaryBriefing) { briefing in
+                DocumentSummarySheet(
+                    briefing: briefing,
+                    documentText: summaryText,
+                    pages: vm.pages,
+                    onSign: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            confirmConvertSign()
+                        }
+                    },
+                    onStamp: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            showSignStampEditor = true
+                        }
+                    },
+                    onPagesUpdated: { vm.pages = $0 }
+                ) {
+                    summaryBriefing = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        openImportedEditor()
+                    }
+                }
+            }
+            .documentCaution(pending: $caution, isReading: readingDocument)
+        }
+    }
+
+    private var editorPages: [UIImage] {
+        if let doc = vm.processedDocument {
+            return ExportService.shared.imagesForSigning(doc, existing: vm.pages, preferExisting: true)
+        }
+        return vm.pages
+    }
+
+    private func applyImportIntent() {
+        guard let choice = importIntent else { return }
+        importIntent = nil
+        switch choice {
+        case .edit:
+            openImportedEditor()
+        case .summarize:
+            Task { await summarizeImport() }
+        }
+    }
+
+    private func openImportedEditor() {
+        if vm.pages.isEmpty, !vm.extractedText.isEmpty {
+            vm.pages = ExportService.shared.renderTextPages(vm.makeDocument())
+            vm.pageCount = max(vm.pageCount, vm.pages.count)
+        }
+        guard !editorPages.isEmpty else { return }
+        editorMode = .edit
+        showDocumentEditor = true
+    }
+
+    private func summarizeImport() async {
+        readingDocument = true
+        let briefing = await DocumentBriefingService.shared.prepare(
+            fileName: vm.selectedFileName ?? "Document",
+            text: vm.extractedText,
+            images: vm.pages,
+            confidential: false
+        )
+        readingDocument = false
+        summaryText = vm.extractedText
+        summaryBriefing = briefing
+    }
+
+    private func confirmConvertSign() {
+        let doc = vm.processedDocument
+        DocumentActionGuard.confirm(
+            purpose: .sign,
+            fileName: doc?.fileName ?? vm.selectedFileName ?? "Document",
+            text: doc?.briefingText ?? vm.extractedText,
+            images: vm.pages,
+            confidential: doc?.isConfidential == true,
+            setReading: { readingDocument = $0 },
+            setCaution: { caution = $0 }
+        ) {
+            showSignStampEditor = true
         }
     }
 
@@ -291,7 +387,7 @@ struct ConvertView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
             }
 
-            Text("\(doc.pageCount) page(s) converted to \(vm.outputFormat.rawValue). Sign and stamp it first, or export it now.")
+            Text("\(doc.pageCount) page(s) converted to \(vm.outputFormat.rawValue). Ask the assistant, sign it, or export it.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
 
@@ -300,6 +396,19 @@ struct ConvertView: View {
                 set: { vm.processedDocument = $0 }
             )) { updated in
                 appState.addDocument(updated, images: vm.pages, signed: updated.wasSigned == true)
+            }
+
+            Button {
+                AppAnalytics.tap("convert_ask_assistant")
+                Task { await summarizeImport() }
+            } label: {
+                Label("Ask the assistant", systemImage: "sparkles")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Color.purple)
+                    .cornerRadius(14)
             }
 
             DocumentEditorLaunchRow(
@@ -317,7 +426,7 @@ struct ConvertView: View {
 
             Button {
                 AppAnalytics.tap("convert_sign_stamp")
-                showSignStampEditor = true
+                confirmConvertSign()
             } label: {
                 Label("Sign / Stamp", systemImage: "signature")
                     .font(.headline)
