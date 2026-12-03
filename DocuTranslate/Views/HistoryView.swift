@@ -9,6 +9,8 @@ struct HistoryView: View {
     @State private var isPreparingShare = false
     @State private var shareError: String?
     @State private var pendingShare: PendingProtectedShare?
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
 
     enum HistoryFilter: String, CaseIterable {
         case all = "All"
@@ -80,6 +82,7 @@ struct HistoryView: View {
                     ExportingOverlay(message: "Preparing…")
                 }
             }
+            .documentCaution(pending: $caution, isReading: readingDocument)
             .alert("Couldn’t Share", isPresented: .init(
                 get: { shareError != nil },
                 set: { if !$0 { shareError = nil } }
@@ -93,18 +96,35 @@ struct HistoryView: View {
 
     private func shareDocument(_ document: TranslatedDocument) async {
         isPreparingShare = true
-        defer { isPreparingShare = false }
         do {
             var images = appState.images(for: document)
+            var source = document
             if document.requiresFaceID == true, images.isEmpty {
-                images = try await HistoryStore.shared.unlockConfidential(document).pages
+                let opened = try await HistoryStore.shared.unlockConfidential(document)
+                images = opened.pages
+                source.originalText = opened.originalText
+                source.translatedText = opened.translatedText
             }
-            pendingShare = PendingProtectedShare(
-                document: document,
-                images: images,
-                code: ShareKeyCode.make()
-            )
+            isPreparingShare = false
+            let snapshot = source
+            let pages = images
+            DocumentActionGuard.confirm(
+                purpose: .send,
+                fileName: snapshot.fileName,
+                text: snapshot.briefingText,
+                images: pages,
+                confidential: snapshot.isConfidential,
+                setReading: { readingDocument = $0 },
+                setCaution: { caution = $0 }
+            ) {
+                pendingShare = PendingProtectedShare(
+                    document: snapshot,
+                    images: pages,
+                    code: ShareKeyCode.make()
+                )
+            }
         } catch {
+            isPreparingShare = false
             shareError = error.localizedDescription
         }
     }
@@ -379,6 +399,8 @@ struct HistoryDocumentViewer: View {
     @State private var showRemoveStampConfirm = false
     @State private var showPaywall = false
     @State private var pendingShare: PendingProtectedShare?
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
     @State private var unlocking = false
     @State private var didRequestUnlock = false
 
@@ -512,6 +534,7 @@ struct HistoryDocumentViewer: View {
                     ExportingOverlay(message: "Preparing…")
                 }
             }
+            .documentCaution(pending: $caution, isReading: readingDocument)
             .alert("Couldn’t Share", isPresented: .init(
                 get: { shareError != nil },
                 set: { if !$0 { shareError = nil } }
@@ -615,11 +638,7 @@ struct HistoryDocumentViewer: View {
             HStack(spacing: 12) {
                 Button {
                     AppAnalytics.tap("history_sign_stamp")
-                    if unsignedSnapshot.isEmpty {
-                        let storedUnsigned = HistoryStore.shared.unsignedImages(for: liveDocument)
-                        unsignedSnapshot = storedUnsigned.isEmpty ? liveImages : storedUnsigned
-                    }
-                    showSignStampEditor = true
+                    confirmHistorySign()
                 } label: {
                     Label("Sign / Stamp", systemImage: "signature")
                         .font(.subheadline.weight(.semibold))
@@ -689,9 +708,26 @@ struct HistoryDocumentViewer: View {
         }
     }
 
+    private func confirmHistorySign() {
+        DocumentActionGuard.confirm(
+            purpose: .sign,
+            fileName: liveDocument.fileName,
+            text: liveDocument.briefingText,
+            images: liveImages,
+            confidential: liveDocument.isConfidential,
+            setReading: { readingDocument = $0 },
+            setCaution: { caution = $0 }
+        ) {
+            if unsignedSnapshot.isEmpty {
+                let storedUnsigned = HistoryStore.shared.unsignedImages(for: liveDocument)
+                unsignedSnapshot = storedUnsigned.isEmpty ? liveImages : storedUnsigned
+            }
+            showSignStampEditor = true
+        }
+    }
+
     private func shareCurrentDocument() async {
         isPreparingShare = true
-        defer { isPreparingShare = false }
         do {
             var images = liveImages
             if liveDocument.requiresFaceID == true, images.isEmpty {
@@ -701,12 +737,26 @@ struct HistoryDocumentViewer: View {
                 liveDocument.originalText = opened.originalText
                 liveDocument.translatedText = opened.translatedText
             }
-            pendingShare = PendingProtectedShare(
-                document: liveDocument,
-                images: images,
-                code: ShareKeyCode.make()
-            )
+            isPreparingShare = false
+            let snapshot = liveDocument
+            let pages = images
+            DocumentActionGuard.confirm(
+                purpose: .send,
+                fileName: snapshot.fileName,
+                text: snapshot.briefingText,
+                images: pages,
+                confidential: snapshot.isConfidential,
+                setReading: { readingDocument = $0 },
+                setCaution: { caution = $0 }
+            ) {
+                pendingShare = PendingProtectedShare(
+                    document: snapshot,
+                    images: pages,
+                    code: ShareKeyCode.make()
+                )
+            }
         } catch {
+            isPreparingShare = false
             shareError = error.localizedDescription
         }
     }

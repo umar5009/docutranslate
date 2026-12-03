@@ -6,30 +6,48 @@ struct ScanView: View {
     @EnvironmentObject var appState: AppState
     @StateObject private var vm = ScanViewModel()
     @State private var showFullPreview = false
+    @State private var importIntent: ImportIntent?
+    @State private var summaryBriefing: DocumentBriefing?
+    @State private var summaryText = ""
+    @State private var summaryPages: [UIImage] = []
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
 
     var body: some View {
         NavigationStack {
             Group {
-                if vm.session.pages.isEmpty {
+                if vm.awaitingImportChoice {
+                    importHold
+                } else if vm.session.pages.isEmpty {
                     emptyState
                 } else {
                     scanEditor
                 }
             }
             .navigationTitle("Scan Document")
-            .navigationBarTitleDisplayMode(vm.session.pages.isEmpty ? .large : .inline)
+            .navigationBarTitleDisplayMode(vm.session.pages.isEmpty || vm.awaitingImportChoice ? .large : .inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if !vm.session.pages.isEmpty, !vm.awaitingImportChoice {
+                        Button {
+                            AppAnalytics.tap("scan_summary")
+                            Task { await summarizeScan() }
+                        } label: {
+                            Image(systemName: "text.quote")
+                        }
+                    }
                     if !vm.session.pages.isEmpty {
                         Button("Clear", action: AppAnalytics.action("scan_clear") { vm.clearSession() })
                             .foregroundColor(.red)
                     }
-                    Button {
-                        AppAnalytics.tap("scan_add_page")
-                        vm.showActionSheet = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
+                    if !vm.awaitingImportChoice {
+                        Button {
+                            AppAnalytics.tap("scan_add_page")
+                            vm.showActionSheet = true
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                        }
                     }
                 }
             }
@@ -85,9 +103,114 @@ struct ScanView: View {
                 )
             }
             .onChange(of: vm.photoPickerItems) { items in
+                guard !items.isEmpty else { return }
                 Task { await vm.loadPhotos(from: items) }
             }
+            .sheet(isPresented: $vm.showImportIntent, onDismiss: applyImportIntent) {
+                ImportIntentSheet(
+                    pageCount: vm.session.pages.count,
+                    fileName: "Scanned document",
+                    onSelect: { importIntent = $0 }
+                )
+            }
+            .sheet(item: $summaryBriefing, onDismiss: { vm.revealEditor() }) { briefing in
+                DocumentSummarySheet(
+                    briefing: briefing,
+                    documentText: summaryText,
+                    pages: summaryPages,
+                    onSign: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            vm.revealEditor()
+                            confirmScanSign()
+                        }
+                    },
+                    onStamp: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            vm.revealEditor()
+                            vm.showSignStampEditor = true
+                        }
+                    },
+                    onPagesUpdated: { images in
+                        summaryPages = images
+                        vm.applyRenderedPages(images, signed: true)
+                    }
+                ) {
+                    summaryBriefing = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        vm.documentEditorMode = .edit
+                        vm.showDocumentEditor = true
+                    }
+                }
+            }
+            .documentCaution(pending: $caution, isReading: readingDocument)
         }
+    }
+
+    private func applyImportIntent() {
+        let choice = importIntent
+        importIntent = nil
+        switch choice {
+        case .edit:
+            vm.revealEditor()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                vm.documentEditorMode = .edit
+                vm.showDocumentEditor = true
+            }
+        case .summarize:
+            Task { await summarizeScan() }
+        case nil:
+            vm.revealEditor()
+        }
+    }
+
+    private func summarizeScan() async {
+        readingDocument = true
+        let text = await vm.extractAllText()
+        let briefing = await DocumentBriefingService.shared.prepare(
+            fileName: "Scanned document",
+            text: text,
+            images: vm.session.pages.map(\.displayImage),
+            confidential: false
+        )
+        readingDocument = false
+        summaryText = text
+        summaryPages = vm.session.pages.map(\.displayImage)
+        summaryBriefing = briefing
+    }
+
+    private func confirmScanSign() {
+        Task {
+            readingDocument = true
+            let text = await vm.extractAllText()
+            readingDocument = false
+            DocumentActionGuard.confirm(
+                purpose: .sign,
+                fileName: "Scanned document",
+                text: text,
+                images: vm.session.pages.map(\.displayImage),
+                confidential: false,
+                setReading: { readingDocument = $0 },
+                setCaution: { caution = $0 }
+            ) {
+                vm.showSignStampEditor = true
+            }
+        }
+    }
+
+    private var importHold: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            ProgressView()
+            Text(vm.session.pages.isEmpty
+                 ? "Preparing your document…"
+                 : (vm.session.pages.count == 1 ? "1 page ready" : "\(vm.session.pages.count) pages ready"))
+                .font(.headline)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
     }
 
     // MARK: - Empty State
@@ -108,7 +231,7 @@ struct ScanView: View {
             VStack(spacing: 8) {
                 Text("Scan Any Document")
                     .font(.title2.bold())
-                Text("Use your camera, photos app, or import\na file to begin scanning")
+                Text("Scan, import photos, or choose a file.\nThen edit it, or read a short summary.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -477,7 +600,7 @@ struct ScanView: View {
 
             Button {
                 AppAnalytics.tap("scan_sign_stamp")
-                vm.showSignStampEditor = true
+                confirmScanSign()
             } label: {
                 Label("Sign & Stamp", systemImage: "signature")
                     .font(.subheadline.weight(.semibold))

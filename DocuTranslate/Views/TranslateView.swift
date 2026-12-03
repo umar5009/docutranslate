@@ -9,6 +9,12 @@ struct TranslateView: View {
     @State private var showDocumentEditor = false
     @State private var editorMode: DocumentEditorMode = .edit
     @State private var isExporting = false
+    @State private var showImportIntent = false
+    @State private var importIntent: ImportIntent?
+    @State private var summaryBriefing: DocumentBriefing?
+    @State private var summaryText = ""
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
 
     var body: some View {
         NavigationStack {
@@ -40,7 +46,7 @@ struct TranslateView: View {
                 DocumentPickerView(vm: vm)
             }
             .alert("Sign & Stamp", isPresented: $showSignStampPrompt) {
-                Button("Sign / Stamp", action: AppAnalytics.action("translate_prompt_sign") { showSignStampEditor = true })
+                Button("Sign / Stamp", action: AppAnalytics.action("translate_prompt_sign") { confirmTranslateSign() })
                 Button("Not Now", role: .cancel, action: AppAnalytics.action("translate_prompt_later") {})
             } message: {
                 Text("Do you want to add a signature, stamp, or date to this translated document?")
@@ -62,21 +68,22 @@ struct TranslateView: View {
                 }
             }
             .fullScreenCover(isPresented: $showDocumentEditor) {
-                if let doc = vm.translatedDocument ?? vm.translationResult {
-                    DocumentEditorView(
-                        pages: ExportService.shared.imagesForSigning(doc, existing: vm.exportImages),
-                        pageIndex: 0,
-                        fileName: doc.fileName,
-                        initialMode: editorMode
-                    ) { edited in
-                        vm.exportImages = edited
-                        var updated = vm.translatedDocument ?? doc
+                if !translateEditorPages.isEmpty {
+                DocumentEditorView(
+                    pages: translateEditorPages,
+                    pageIndex: 0,
+                    fileName: (vm.translatedDocument ?? vm.translationResult)?.fileName ?? vm.selectedFileName ?? "Document",
+                    initialMode: editorMode
+                ) { edited in
+                    vm.exportImages = edited
+                    if var updated = vm.translatedDocument ?? vm.translationResult {
                         updated.wasEdited = true
                         updated.pageCount = max(updated.pageCount, edited.count)
                         vm.translatedDocument = updated
                         vm.translationResult = updated
                         appState.addDocument(updated, images: edited, signed: updated.wasSigned == true, confirmProtection: true)
                     }
+                }
                 }
             }
             .onChange(of: vm.translationResult?.id) { _, _ in
@@ -99,6 +106,131 @@ struct TranslateView: View {
                 Text(vm.errorMessage)
             }
             .background(AppleTranslationHook())
+            .onChange(of: vm.pendingImportPrompt) { _, pending in
+                guard pending else { return }
+                vm.pendingImportPrompt = false
+                Task {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard vm.selectedFileURL != nil else { return }
+                    showImportIntent = true
+                }
+            }
+            .sheet(isPresented: $showImportIntent, onDismiss: applyImportIntent) {
+                ImportIntentSheet(
+                    pageCount: max(vm.exportImages.count, 1),
+                    fileName: vm.selectedFileName ?? "Document",
+                    onSelect: { importIntent = $0 }
+                )
+            }
+            .sheet(item: $summaryBriefing) { briefing in
+                DocumentSummarySheet(
+                    briefing: briefing,
+                    documentText: summaryText,
+                    pages: vm.exportImages,
+                    onSign: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            confirmTranslateSign()
+                        }
+                    },
+                    onStamp: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            showSignStampEditor = true
+                        }
+                    },
+                    onPagesUpdated: { vm.exportImages = $0 }
+                ) {
+                    summaryBriefing = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        Task { await openImportedEditor() }
+                    }
+                }
+            }
+            .documentCaution(pending: $caution, isReading: readingDocument)
+        }
+    }
+
+    private var translateEditorPages: [UIImage] {
+        if let doc = vm.translatedDocument ?? vm.translationResult {
+            return ExportService.shared.imagesForSigning(doc, existing: vm.exportImages)
+        }
+        return vm.exportImages
+    }
+
+    private func applyImportIntent() {
+        guard let choice = importIntent else { return }
+        importIntent = nil
+        switch choice {
+        case .edit:
+            Task { await openImportedEditor() }
+        case .summarize:
+            Task { await summarizeImport() }
+        }
+    }
+
+    private func openImportedEditor() async {
+        if vm.exportImages.isEmpty {
+            readingDocument = true
+            vm.exportImages = await pagesForImportedFile()
+            readingDocument = false
+        }
+        guard !translateEditorPages.isEmpty else { return }
+        editorMode = .edit
+        showDocumentEditor = true
+    }
+
+    private func pagesForImportedFile() async -> [UIImage] {
+        guard let url = vm.selectedFileURL else { return [] }
+        let rendered = DocumentProcessor.shared.renderPages(from: url)
+        if !rendered.isEmpty { return rendered }
+        guard let extracted = try? await DocumentProcessor.shared.extractText(from: url) else { return [] }
+        vm.inputText = extracted.text
+        let english = Language.english
+        let draft = TranslatedDocument(
+            fileName: vm.selectedFileName ?? "Document",
+            originalLanguage: vm.sourceLanguage,
+            targetLanguage: english,
+            documentType: extracted.type,
+            translatedText: extracted.text,
+            originalText: extracted.text,
+            pageCount: max(extracted.pageCount, 1)
+        )
+        return ExportService.shared.renderTextPages(draft)
+    }
+
+    private func summarizeImport() async {
+        readingDocument = true
+        var text = vm.inputText
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let url = vm.selectedFileURL {
+            if let extracted = try? await DocumentProcessor.shared.extractText(from: url) {
+                text = extracted.text
+                vm.inputText = extracted.text
+            }
+        }
+        let briefing = await DocumentBriefingService.shared.prepare(
+            fileName: vm.selectedFileName ?? "Document",
+            text: text,
+            images: vm.exportImages,
+            confidential: false
+        )
+        readingDocument = false
+        summaryText = text
+        summaryBriefing = briefing
+    }
+
+    private func confirmTranslateSign() {
+        let doc = vm.translatedDocument ?? vm.translationResult
+        DocumentActionGuard.confirm(
+            purpose: .sign,
+            fileName: doc?.fileName ?? vm.selectedFileName ?? "Document",
+            text: doc?.briefingText ?? vm.inputText,
+            images: vm.exportImages,
+            confidential: doc?.isConfidential == true,
+            setReading: { readingDocument = $0 },
+            setCaution: { caution = $0 }
+        ) {
+            showSignStampEditor = true
         }
     }
 
@@ -316,7 +448,7 @@ struct TranslateView: View {
                 scannedImages: ExportService.shared.imagesForSigning(result, existing: vm.exportImages),
                 onSignStamp: {
                     AppAnalytics.tap("translate_sign_stamp")
-                    showSignStampEditor = true
+                    confirmTranslateSign()
                 },
                 onEditDocument: {
                     AppAnalytics.tap("translate_edit_document")
@@ -329,6 +461,18 @@ struct TranslateView: View {
                     showDocumentEditor = true
                 }
             )
+            Button {
+                AppAnalytics.tap("translate_ask_assistant")
+                Task { await summarizeImport() }
+            } label: {
+                Label("Ask the assistant", systemImage: "sparkles")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Color.purple)
+                    .cornerRadius(14)
+            }
             ExportFormatRow(isEnabled: !isExporting) {
                 AppAnalytics.tap("translate_save_history")
                 Task { await exportTranslated(result) }

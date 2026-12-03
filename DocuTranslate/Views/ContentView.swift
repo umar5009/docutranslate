@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var reviewPrompt = ReviewPromptService.shared
+    @ObservedObject private var reminders = DocumentReminderService.shared
 
     var body: some View {
         TabView(selection: $appState.currentTab) {
@@ -77,6 +78,17 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openHistoryTab)) { _ in
             appState.currentTab = .history
+        }
+        .sheet(item: $reminders.delivery) { item in
+            ReminderDeliverySheet(item: item)
+        }
+        .alert("Reminder", isPresented: Binding(
+            get: { reminders.deliveryError != nil },
+            set: { if !$0 { reminders.deliveryError = nil } }
+        )) {
+            Button("OK", role: .cancel) { reminders.deliveryError = nil }
+        } message: {
+            Text(reminders.deliveryError ?? "")
         }
         .alert("Enjoying DocuTranslate?", isPresented: $reviewPrompt.showAlert) {
             Button("Rate App") {
