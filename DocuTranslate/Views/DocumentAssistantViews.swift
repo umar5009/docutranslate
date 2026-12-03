@@ -37,6 +37,8 @@ private struct PreparedSend: Identifiable {
     var pages: [UIImage]
     var route: AssistantRoute
     var email: String
+    var marked: Bool
+    var documentID: UUID
     var fileURL: URL?
 }
 
@@ -53,6 +55,7 @@ struct DocumentSummarySheet: View {
     var onSign: () -> Void = {}
     var onStamp: () -> Void = {}
     var onPagesUpdated: ([UIImage]) -> Void = { _ in }
+    var documentID: UUID? = nil
     var onEdit: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -75,6 +78,12 @@ struct DocumentSummarySheet: View {
     @State private var editorDidApply = false
     @State private var pendingReminder: ReminderDraft?
     @State private var showReminderList = false
+    @State private var showCredits = false
+    @State private var secureBeforeSend: PreparedSend?
+    @State private var ownedDocumentID = UUID()
+    @ObservedObject private var credits = AICreditStore.shared
+
+    private var brandingID: UUID { documentID ?? ownedDocumentID }
 
     var body: some View {
         NavigationStack {
@@ -115,6 +124,12 @@ struct DocumentSummarySheet: View {
                 didRequestIntro = true
                 Task { await loadFirebaseIntro() }
             }
+            .sheet(isPresented: $showCredits) {
+                AICreditPaymentSheet(source: "assistant")
+            }
+            .onChange(of: credits.purchaseRequest) { _, _ in
+                showCredits = true
+            }
             .sheet(isPresented: $showReminderList) {
                 ReminderListScreen(suggestions: briefing.reminders) { draft in
                     await commitReminder(draft)
@@ -133,11 +148,26 @@ struct DocumentSummarySheet: View {
                     handleConsent(updated, choice: choice)
                 }
             }
+            .sheet(item: $secureBeforeSend) { package in
+                ConfidentialSaveSheet(fileName: briefing.title) { choice in
+                    secureBeforeSend = nil
+                    guard choice != .cancel else {
+                        AppAnalytics.log("assistant_secure_choice", ["choice": "cancel"])
+                        return
+                    }
+                    Task { await deliver(package, protection: choice) }
+                }
+            }
             .fullScreenCover(item: $preview) { item in
-                SendPreview(item: item, preparing: preparing) {
+                SendPreview(
+                    item: item,
+                    preparing: preparing,
+                    fileName: briefing.title,
+                    asksToSecure: shouldAskToSecure(item)
+                ) {
                     preview = nil
-                } onSend: {
-                    Task { await deliver(item) }
+                } onSend: { protection in
+                    Task { await deliver(item, protection: protection) }
                 }
             }
             .sheet(isPresented: $showShare) {
@@ -369,18 +399,32 @@ struct DocumentSummarySheet: View {
     }
 
     private var composer: some View {
-        HStack(spacing: 8) {
-            TextField("Ask about this document", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                .submitLabel(.send)
-                .onSubmit { Task { await ask() } }
+        VStack(spacing: 6) {
             Button {
-                Task { await ask() }
+                showCredits = true
             } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
+                HStack {
+                    Text(credits.balanceLabel)
+                    Spacer()
+                    Text("Buy more")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundColor(credits.balance == 0 ? .orange : .purple)
             }
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || asking)
+            .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                TextField("Ask about this document", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .submitLabel(.send)
+                    .onSubmit { Task { await ask() } }
+                Button {
+                    Task { await ask() }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || asking)
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
@@ -605,12 +649,14 @@ struct DocumentSummarySheet: View {
                 includeDate: draft.action.dates,
                 route: draft.action.route,
                 email: draft.email,
+                sourceDocumentID: brandingID,
                 replacing: draft.existingID
             )
             let formatted = draft.date.formatted(date: .abbreviated, time: .shortened)
-            reply("Reminder set for \(formatted). At that time you get a notification, and the app opens the prepared document so you can send it.")
+            reply("Reminder set for \(formatted). Tap the notification to review the signed last page, then send that copy.")
             return nil
         } catch {
+            AppAnalytics.log("reminder_save_failed", ["source": "assistant"])
             return error.localizedDescription
         }
     }
@@ -725,11 +771,31 @@ struct DocumentSummarySheet: View {
             break
         case .viewFirst:
             let prepared = markedPages(item)
-            preview = PreparedSend(pages: prepared, route: item.route, email: item.email)
+            preview = PreparedSend(
+                pages: prepared,
+                route: item.route,
+                email: item.email,
+                marked: item.sign || item.stamp || item.date,
+                documentID: brandingID
+            )
         case .sendNow:
             let prepared = markedPages(item)
-            let package = PreparedSend(pages: prepared, route: item.route, email: item.email)
-            Task { await deliver(package) }
+            let package = PreparedSend(
+                pages: prepared,
+                route: item.route,
+                email: item.email,
+                marked: item.sign || item.stamp || item.date,
+                documentID: brandingID
+            )
+            if shouldAskToSecure(package) {
+                AppAnalytics.log("assistant_secure_prompt", ["route": package.route.rawValue])
+                Task {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    secureBeforeSend = package
+                }
+            } else {
+                Task { await deliver(package, protection: nil) }
+            }
         }
     }
 
@@ -765,30 +831,85 @@ struct DocumentSummarySheet: View {
         }
     }
 
-    private func deliver(_ package: PreparedSend) async {
+    private func shouldAskToSecure(_ package: PreparedSend) -> Bool {
+        guard package.marked else { return false }
+        let stored = HistoryStore.shared.documents.first { $0.id == package.documentID }
+        return stored?.requiresFaceID != true
+    }
+
+    private func storeSignedCopy(_ package: PreparedSend, faceID: Bool) async throws {
+        var document = HistoryStore.shared.documents.first { $0.id == package.documentID }
+            ?? BrandingStore.documentForShare(
+                id: package.documentID,
+                fileName: briefing.title,
+                text: documentText,
+                marked: true
+            )
+        if document.fileName.isEmpty { document.fileName = briefing.title }
+        document.wasSigned = true
+        document.pageCount = max(document.pageCount, package.pages.count)
+        if faceID {
+            try await ConfidentialStore.authorizeAndArm(id: package.documentID)
+            document.requiresFaceID = true
+        } else {
+            document.requiresFaceID = false
+        }
+        HistoryStore.shared.add(document, images: package.pages, signed: true)
+    }
+
+    private func deliver(_ package: PreparedSend, protection: SaveProtectionChoice?) async {
         preparing = true
         defer { preparing = false }
-        let english = Language.english
-        let document = TranslatedDocument(
+        if let protection {
+            do {
+                switch protection {
+                case .cancel:
+                    AppAnalytics.log("assistant_secure_choice", ["choice": "cancel"])
+                    return
+                case .faceID:
+                    try await storeSignedCopy(package, faceID: true)
+                    AppAnalytics.log("assistant_secure_choice", ["choice": "face_id"])
+                case .standard:
+                    try await storeSignedCopy(package, faceID: false)
+                    AppAnalytics.log("assistant_secure_choice", ["choice": "standard"])
+                }
+            } catch {
+                AppAnalytics.log("assistant_secure_failed")
+                notice = error.localizedDescription
+                return
+            }
+        }
+        if package.marked {
+            BrandingStore.recordCompletedDocument(package.documentID)
+        }
+        let document = BrandingStore.documentForShare(
+            id: package.documentID,
             fileName: briefing.title,
-            originalLanguage: english,
-            targetLanguage: english,
-            documentType: .pdf,
-            translatedText: documentText,
-            originalText: documentText,
-            pageCount: max(package.pages.count, 1)
+            text: documentText,
+            marked: package.marked
         )
+        AppAnalytics.log("assistant_send", [
+            "route": package.route.rawValue,
+            "marked": package.marked ? "true" : "false",
+            "watermark": document.showsBrandingTag ? "true" : "false"
+        ])
         do {
             let url = try await ExportService.shared.makeShareFile(document: document, images: package.pages)
             preview = nil
             if package.route == .email, MFMailComposeViewController.canSendMail() {
                 mailRecipients = emailAddress(package.email).map { [$0] } ?? []
                 mailFile = url
+                AppAnalytics.log("assistant_mail_opened", ["watermark": document.showsBrandingTag ? "true" : "false"])
             } else {
                 shareItems = [url]
                 showShare = true
+                AppAnalytics.log("assistant_share_opened", [
+                    "route": package.route.rawValue,
+                    "watermark": document.showsBrandingTag ? "true" : "false"
+                ])
             }
         } catch {
+            AppAnalytics.log("assistant_send_failed", ["route": package.route.rawValue])
             notice = error.localizedDescription
         }
     }
@@ -906,28 +1027,56 @@ private struct SendConsentSheet: View {
 private struct SendPreview: View {
     let item: PreparedSend
     var preparing: Bool
+    var fileName: String
+    var asksToSecure: Bool
     var onClose: () -> Void
-    var onSend: () -> Void
+    var onSend: (SaveProtectionChoice?) -> Void
     @State private var page = 0
+    @State private var showPaywall = false
+    @State private var askSecure = false
+    @ObservedObject private var branding = BrandingStore.shared
+
+    private var showsWatermark: Bool {
+        _ = branding.watermarkRevision
+        guard item.marked else { return false }
+        return BrandingStore.documentForShare(
+            id: item.documentID,
+            fileName: "",
+            text: "",
+            marked: true
+        )        .showsBrandingTag
+    }
+
+    private func beginSend() {
+        if asksToSecure {
+            AppAnalytics.log("assistant_secure_prompt", ["route": item.route.rawValue])
+            askSecure = true
+        } else {
+            onSend(nil)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                TabView(selection: $page) {
-                    ForEach(item.pages.indices, id: \.self) { index in
-                        ZoomablePageImage(image: item.pages[index])
-                            .tag(index)
-                            .padding(8)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: item.pages.count > 1 ? .automatic : .never))
-                .background(Color.black)
+                DocumentPageScroller(
+                    pages: item.pages,
+                    page: $page,
+                    showsPaywallWatermark: showsWatermark,
+                    onPaywall: { showPaywall = true }
+                )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
                 VStack(spacing: 10) {
-                    Text("Read it, then send it on \(item.route.title), or close this and it will not be sent.")
+                    Text(item.pages.count > 1 ? "Page \(page + 1) of \(item.pages.count). Scroll to read, swipe sideways for the next page." : "Scroll to read. Pinch, then drag to move around the page.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
-                    Button(action: onSend) {
+                    Text("Send it on \(item.route.title), or close this and it will not be sent.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button(action: beginSend) {
                         Label(preparing ? "Preparing…" : "Send on \(item.route.title)", systemImage: "paperplane")
                             .font(.headline)
                             .foregroundColor(.white)
@@ -946,6 +1095,24 @@ private struct SendPreview: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Don't send", action: onClose)
+                }
+            }
+            .onAppear {
+                if item.marked {
+                    BrandingStore.recordCompletedDocument(item.documentID)
+                }
+            }
+            .sheet(isPresented: $showPaywall) {
+                RemoveTagPaymentSheet(documentID: item.documentID) {}
+            }
+            .sheet(isPresented: $askSecure) {
+                ConfidentialSaveSheet(fileName: fileName) { choice in
+                    askSecure = false
+                    guard choice != .cancel else {
+                        AppAnalytics.log("assistant_secure_choice", ["choice": "cancel"])
+                        return
+                    }
+                    onSend(choice)
                 }
             }
         }
@@ -1204,6 +1371,200 @@ private struct ReminderScheduleSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
+}
+
+struct ReminderPreparedView: View {
+    let item: ReminderPreparedFile
+    @Environment(\.dismiss) private var dismiss
+    @State private var page: Int
+    @State private var outgoing: OutgoingReminderFile?
+    @State private var errorText: String?
+    @State private var preparing = false
+    @State private var showPaywall = false
+    @State private var askSecure = false
+    @ObservedObject private var branding = BrandingStore.shared
+
+    private var showsWatermark: Bool {
+        _ = branding.watermarkRevision
+        guard item.includeMarks else { return false }
+        return BrandingStore.documentForShare(
+            id: item.documentID,
+            fileName: item.title,
+            text: "",
+            marked: true
+        ).showsBrandingTag
+    }
+
+    init(item: ReminderPreparedFile) {
+        self.item = item
+        _page = State(initialValue: max(item.pages.count - 1, 0))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                DocumentPageScroller(
+                    pages: item.pages,
+                    page: $page,
+                    showsPaywallWatermark: showsWatermark,
+                    onPaywall: { showPaywall = true }
+                )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                VStack(spacing: 10) {
+                    Text(page == item.pages.count - 1 ? "Last page" : "Page \(page + 1) of \(item.pages.count)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    Text(item.summary)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                    if let errorText {
+                        Text(errorText)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                            .multilineTextAlignment(.center)
+                    }
+                    Button(action: beginSend) {
+                        Label(preparing ? "Preparing…" : sendTitle, systemImage: "paperplane")
+                            .font(.headline)
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Color.blue)
+                            .cornerRadius(14)
+                    }
+                    .disabled(preparing)
+                }
+                .padding()
+                .background(Color(.systemBackground))
+            }
+            .navigationTitle(item.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Not now") { dismiss() }
+                }
+            }
+            .onAppear {
+                if item.includeMarks {
+                    BrandingStore.recordCompletedDocument(item.documentID)
+                }
+            }
+            .onDisappear {
+                DocumentReminderService.shared.didClosePreview(id: item.id)
+            }
+            .sheet(isPresented: $showPaywall) {
+                RemoveTagPaymentSheet(documentID: item.documentID) {}
+            }
+            .sheet(isPresented: $askSecure) {
+                ConfidentialSaveSheet(fileName: item.title) { choice in
+                    askSecure = false
+                    guard choice != .cancel else {
+                        AppAnalytics.log("reminder_secure_choice", ["choice": "cancel"])
+                        return
+                    }
+                    Task { await send(protection: choice) }
+                }
+            }
+        }
+        .sheet(item: $outgoing) { file in
+            if file.mail {
+                MailComposeSheet(
+                    recipients: item.email.contains("@") ? [item.email] : [],
+                    subject: item.title,
+                    body: "The signed document is attached.",
+                    attachment: file.url
+                )
+            } else {
+                ActivityShareSheet(items: [file.url])
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    private var sendTitle: String {
+        if item.route == "whatsapp" { return "Send this copy on WhatsApp" }
+        if item.route == "email" { return "Email this copy" }
+        return "Share this copy"
+    }
+
+    private func beginSend() {
+        if shouldAskToSecure {
+            AppAnalytics.log("reminder_secure_prompt", ["route": item.route ?? "share"])
+            askSecure = true
+        } else {
+            Task { await send(protection: nil) }
+        }
+    }
+
+    private var shouldAskToSecure: Bool {
+        guard item.includeMarks else { return false }
+        let stored = HistoryStore.shared.documents.first { $0.id == item.documentID }
+        return stored?.requiresFaceID != true
+    }
+
+    private func send(protection: SaveProtectionChoice?) async {
+        if let protection {
+            do {
+                var document = HistoryStore.shared.documents.first { $0.id == item.documentID }
+                    ?? BrandingStore.documentForShare(
+                        id: item.documentID,
+                        fileName: item.title,
+                        text: "",
+                        marked: true
+                    )
+                if document.fileName.isEmpty { document.fileName = item.title }
+                document.wasSigned = true
+                document.pageCount = max(document.pageCount, item.pages.count)
+                switch protection {
+                case .cancel:
+                    return
+                case .faceID:
+                    try await ConfidentialStore.authorizeAndArm(id: item.documentID)
+                    document.requiresFaceID = true
+                    AppAnalytics.log("reminder_secure_choice", ["choice": "face_id"])
+                case .standard:
+                    document.requiresFaceID = false
+                    AppAnalytics.log("reminder_secure_choice", ["choice": "standard"])
+                }
+                HistoryStore.shared.add(document, images: item.pages, signed: true)
+            } catch {
+                AppAnalytics.log("reminder_secure_failed")
+                errorText = error.localizedDescription
+                return
+            }
+        }
+        preparing = true
+        defer { preparing = false }
+        do {
+            if item.includeMarks {
+                BrandingStore.recordCompletedDocument(item.documentID)
+            }
+            let document = BrandingStore.documentForShare(
+                id: item.documentID,
+                fileName: item.title,
+                text: "",
+                marked: item.includeMarks
+            )
+            let pages = DocumentBranding.apply(item.pages, to: document)
+            let url = try DocumentReminderService.shared.renderedShareFile(pages: pages, title: item.title)
+            AppAnalytics.log("reminder_sent", [
+                "route": item.route ?? "share",
+                "watermark": document.showsBrandingTag ? "true" : "false"
+            ])
+            let mail = item.route == "email" && MFMailComposeViewController.canSendMail()
+            outgoing = OutgoingReminderFile(url: url, mail: mail)
+        } catch {
+            AppAnalytics.log("reminder_send_failed", ["route": item.route ?? "share"])
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+private struct OutgoingReminderFile: Identifiable {
+    let id = UUID()
+    let url: URL
+    let mail: Bool
 }
 
 struct ReminderDeliverySheet: View {

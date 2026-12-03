@@ -128,12 +128,7 @@ extension PushNotificationService: UNUserNotificationCenterDelegate {
             "foreground": "true",
             "id": notification.request.identifier
         ])
-        if let id = notification.request.content.userInfo["reminderID"] as? String {
-            Task { @MainActor in
-                await DocumentReminderService.shared.beginDelivery(id: id)
-            }
-        }
-        completionHandler([.banner, .sound, .badge])
+        completionHandler([.banner, .sound, .badge, .list])
     }
 
     func userNotificationCenter(
@@ -174,4 +169,5 @@ extension PushNotificationService: MessagingDelegate {
 
 extension Notification.Name {
     static let openHistoryTab = Notification.Name("openHistoryTab")
+    static let openRemindersTab = Notification.Name("openRemindersTab")
 }

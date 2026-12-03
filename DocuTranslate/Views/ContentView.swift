@@ -37,6 +37,12 @@ struct ContentView: View {
                 }
                 .tag(AppState.Tab.history)
 
+            RemindersView()
+                .tabItem {
+                    Label("Reminders", systemImage: "bell.fill")
+                }
+                .tag(AppState.Tab.reminders)
+
             SettingsView()
                 .tabItem {
                     Label("Settings", systemImage: "gearshape.fill")
@@ -78,6 +84,12 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openHistoryTab)) { _ in
             appState.currentTab = .history
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openRemindersTab)) { _ in
+            appState.currentTab = .reminders
+        }
+        .fullScreenCover(item: $reminders.prepared) { item in
+            ReminderPreparedView(item: item)
         }
         .sheet(item: $reminders.delivery) { item in
             ReminderDeliverySheet(item: item)

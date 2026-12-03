@@ -27,6 +27,7 @@ class AppState: ObservableObject {
         case convert = "Convert"
         case translate = "Translate"
         case history = "History"
+        case reminders = "Reminders"
         case settings = "Settings"
 
         var icon: String {
@@ -36,6 +37,7 @@ class AppState: ObservableObject {
             case .convert: return "arrow.triangle.2.circlepath"
             case .translate: return "globe"
             case .history: return "clock.arrow.circlepath"
+            case .reminders: return "bell.fill"
             case .settings: return "gearshape.fill"
             }
         }

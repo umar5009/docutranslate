@@ -6,7 +6,6 @@ struct FullScreenSignatureView: View {
 
     @State private var canvasView = PKCanvasView()
     @State private var inkColor: Color = .black
-    @State private var shouldSave = false
 
     let onComplete: (UIImage?) -> Void
 
@@ -73,12 +72,12 @@ struct FullScreenSignatureView: View {
                     }
                     .padding(.horizontal, 24)
 
-                    Toggle(isOn: $shouldSave) {
-                        Text("Save signature for future use")
-                            .font(.subheadline)
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
+                    Label("Saved for the next document", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
                 }
                 .padding(.top, 8)
             }
@@ -108,7 +107,7 @@ struct FullScreenSignatureView: View {
 
     private func finish() {
         guard let image = service.signatureFromCanvas(canvasView) else { return }
-        if shouldSave { service.saveSignature(image) }
+        service.saveSignature(image)
         onComplete(image)
         dismiss()
     }

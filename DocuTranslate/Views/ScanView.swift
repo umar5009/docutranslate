@@ -135,7 +135,8 @@ struct ScanView: View {
                     onPagesUpdated: { images in
                         summaryPages = images
                         vm.applyRenderedPages(images, signed: true)
-                    }
+                    },
+                    documentID: vm.session.id
                 ) {
                     summaryBriefing = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -784,17 +785,11 @@ private struct ScanFullPreview: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                TabView(selection: $pageIndex) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        ZoomablePageImage(image: pages[index])
-                            .tag(index)
-                            .padding(8)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: pages.count > 1 ? .automatic : .never))
-                .background(Color.black)
+                DocumentPageScroller(pages: pages, page: $pageIndex)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
 
-                Text(pages.count > 1 ? "Page \(pageIndex + 1) of \(pages.count)  ·  Hold to magnify" : "Hold to magnify · Pinch to zoom")
+                Text(pages.count > 1 ? "Page \(pageIndex + 1) of \(pages.count)  ·  Scroll to read · Swipe sideways" : "Scroll to read · Pinch and drag")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.secondary)
                     .padding(.vertical, 10)

@@ -139,7 +139,8 @@ struct TranslateView: View {
                             showSignStampEditor = true
                         }
                     },
-                    onPagesUpdated: { vm.exportImages = $0 }
+                    onPagesUpdated: { vm.exportImages = $0 },
+                    documentID: vm.translatedDocument?.id
                 ) {
                     summaryBriefing = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {

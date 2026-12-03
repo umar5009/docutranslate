@@ -1,9 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct HistoryView: View {
     @EnvironmentObject var appState: AppState
     @State private var searchText = ""
+    @State private var library: HistoryLibrary = .normal
     @State private var selectedFilter: HistoryFilter = .all
+    @State private var dateFilter: HistoryDateFilter = .all
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var isPreparingShare = false
@@ -11,6 +14,11 @@ struct HistoryView: View {
     @State private var pendingShare: PendingProtectedShare?
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
+
+    enum HistoryLibrary: String, CaseIterable {
+        case normal = "Normal Docs"
+        case secured = "Secured Docs"
+    }
 
     enum HistoryFilter: String, CaseIterable {
         case all = "All"
@@ -21,8 +29,49 @@ struct HistoryView: View {
         case favorites = "Favorites"
     }
 
+    enum HistoryDateFilter: String, CaseIterable {
+        case all = "All"
+        case today = "Today"
+        case yesterday = "Yesterday"
+        case thisWeek = "This week"
+        case lastWeek = "Last week"
+        case thisMonth = "This month"
+        case lastMonth = "Last month"
+
+        func includes(_ date: Date, calendar: Calendar = .current, now: Date = Date()) -> Bool {
+            switch self {
+            case .all:
+                return true
+            case .today:
+                return calendar.isDateInToday(date)
+            case .yesterday:
+                return calendar.isDateInYesterday(date)
+            case .thisWeek:
+                guard let interval = calendar.dateInterval(of: .weekOfYear, for: now) else { return false }
+                return interval.contains(date)
+            case .lastWeek:
+                guard let thisWeek = calendar.dateInterval(of: .weekOfYear, for: now),
+                      let previous = calendar.date(byAdding: .day, value: -1, to: thisWeek.start),
+                      let interval = calendar.dateInterval(of: .weekOfYear, for: previous) else { return false }
+                return interval.contains(date)
+            case .thisMonth:
+                return calendar.isDate(date, equalTo: now, toGranularity: .month)
+            case .lastMonth:
+                guard let thisMonth = calendar.dateInterval(of: .month, for: now),
+                      let previous = calendar.date(byAdding: .day, value: -1, to: thisMonth.start) else { return false }
+                return calendar.isDate(date, equalTo: previous, toGranularity: .month)
+            }
+        }
+    }
+
+    private var libraryDocuments: [TranslatedDocument] {
+        appState.recentDocuments.filter { document in
+            library == .secured ? document.requiresFaceID == true : document.requiresFaceID != true
+        }
+    }
+
     private var filteredDocuments: [TranslatedDocument] {
-        var docs = appState.recentDocuments
+        var docs = libraryDocuments.filter { dateFilter.includes($0.createdAt) }
 
         switch selectedFilter {
         case .pdf:       docs = docs.filter { $0.documentType == .pdf }
@@ -49,8 +98,9 @@ struct HistoryView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if appState.recentDocuments.isEmpty {
+            VStack(spacing: 0) {
+                libraryPicker
+                if libraryDocuments.isEmpty {
                     emptyState
                 } else {
                     documentList
@@ -60,9 +110,9 @@ struct HistoryView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    if !appState.recentDocuments.isEmpty {
-                        Button("Clear All", action: AppAnalytics.action("history_clear_all") {
-                            appState.clearHistory()
+                    if !libraryDocuments.isEmpty {
+                        Button("Clear All", action: AppAnalytics.action("history_clear_all", ["library": library.rawValue]) {
+                            appState.deleteDocuments(ids: libraryDocuments.map(\.id))
                         })
                         .foregroundColor(.red)
                     }
@@ -148,19 +198,51 @@ struct HistoryView: View {
 
     private var emptyState: some View {
         VStack(spacing: 16) {
-            Image(systemName: "clock.arrow.circlepath")
+            Image(systemName: library == .secured ? "lock.fill" : "clock.arrow.circlepath")
                 .font(.system(size: 48, weight: .light))
                 .foregroundColor(.secondary)
-            Text("No History Yet")
+            Text(library == .secured ? "No secured documents" : "No documents yet")
                 .font(.title3.bold())
-            Text("Generated, translated, and signed documents will appear here")
+            Text(library == .secured
+                 ? "Documents you lock with Face ID appear here."
+                 : "Generated, translated, and signed documents will appear here.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
         }
     }
 
+    private var libraryPicker: some View {
+        Picker("Documents", selection: $library) {
+            ForEach(HistoryLibrary.allCases, id: \.self) { item in
+                Text(item.rawValue).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal)
+        .padding(.top, 10)
+        .onChange(of: library) { _, value in
+            AppAnalytics.tap("history_library", ["library": value.rawValue])
+        }
+    }
+
     private var documentList: some View {
         VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(HistoryDateFilter.allCases, id: \.self) { filter in
+                        FilterButton(
+                            title: filter.rawValue,
+                            isSelected: dateFilter == filter
+                        ) {
+                            AppAnalytics.tap("history_date_filter", ["filter": filter.rawValue])
+                            dateFilter = filter
+                        }
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 10)
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(HistoryFilter.allCases, id: \.self) { filter in
@@ -780,22 +862,15 @@ struct HistoryDocumentViewer: View {
 
     private var pagePreview: some View {
         VStack(spacing: 0) {
-            TabView(selection: $pageIndex) {
-                ForEach(pages.indices, id: \.self) { index in
-                    ZoomablePageImage(
-                        image: pages[index],
-                        showsPaywallWatermark: liveDocument.showsBrandingTag,
-                        onPaywall: {
-                            AppAnalytics.tap("watermark_paywall", ["source": "history"])
-                            showPaywall = true
-                        }
-                    )
-                        .tag(index)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+            DocumentPageScroller(
+                pages: pages,
+                page: $pageIndex,
+                showsPaywallWatermark: liveDocument.showsBrandingTag,
+                onPaywall: {
+                    AppAnalytics.tap("watermark_paywall", ["source": "history"])
+                    showPaywall = true
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: pages.count > 1 ? .automatic : .never))
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack {
@@ -857,65 +932,307 @@ struct ZoomablePageImage: View {
     let image: UIImage
     var showsPaywallWatermark = false
     var onPaywall: (() -> Void)? = nil
-    @State private var scale: CGFloat = 1
-    @State private var lastScale: CGFloat = 1
 
     var body: some View {
-        GeometryReader { geo in
-            let fit = fittedSize(image.size, in: geo.size)
-            ScrollView([.horizontal, .vertical], showsIndicators: scale > 1) {
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: fit.width * scale, height: fit.height * scale)
-                    .documentMagnifier(image: image)
-                    .overlay {
-                        if showsPaywallWatermark {
-                            PaywallWatermarkBadge(
-                                canvasSize: CGSize(width: fit.width * scale, height: fit.height * scale),
-                                onClose: { onPaywall?() }
-                            )
-                        }
-                    }
-                    .frame(minWidth: geo.size.width, minHeight: geo.size.height)
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                scale = min(max(lastScale * value, 1), 6)
-                            }
-                            .onEnded { _ in
-                                lastScale = scale
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if scale > 1 {
-                                scale = 1
-                                lastScale = 1
-                            } else {
-                                scale = 2.2
-                                lastScale = 2.2
-                            }
-                        }
-                    }
-            }
+        PageZoomScroll(image: image, showsPaywallWatermark: showsPaywallWatermark, onPaywall: onPaywall)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+    }
+}
+
+struct DocumentPageScroller: UIViewRepresentable {
+    let pages: [UIImage]
+    @Binding var page: Int
+    var showsPaywallWatermark = false
+    var onPaywall: (() -> Void)? = nil
+
+    func makeUIView(context: Context) -> DocumentPagingView {
+        let view = DocumentPagingView()
+        view.onPageChange = { newPage in
+            guard context.coordinator.page.wrappedValue != newPage else { return }
+            context.coordinator.page.wrappedValue = newPage
         }
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-        .onAppear {
-            scale = 1
-            lastScale = 1
+        view.onPaywall = onPaywall
+        view.setPages(pages, showsWatermark: showsPaywallWatermark)
+        return view
+    }
+
+    func updateUIView(_ view: DocumentPagingView, context: Context) {
+        view.onPaywall = onPaywall
+        view.setPages(pages, showsWatermark: showsPaywallWatermark)
+        if !view.isTracking && !view.isDecelerating {
+            view.go(to: page)
         }
     }
 
-    private func fittedSize(_ imageSize: CGSize, in bounds: CGSize) -> CGSize {
-        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return bounds
+    func makeCoordinator() -> Coordinator { Coordinator(page: $page) }
+
+    final class Coordinator {
+        var page: Binding<Int>
+        init(page: Binding<Int>) { self.page = page }
+    }
+}
+
+private struct PageZoomScroll: UIViewRepresentable {
+    let image: UIImage
+    var showsPaywallWatermark: Bool
+    var onPaywall: (() -> Void)?
+
+    func makeUIView(context: Context) -> PageZoomScrollView {
+        let view = PageZoomScrollView()
+        view.onPaywall = onPaywall
+        view.setPage(image, showsWatermark: showsPaywallWatermark)
+        return view
+    }
+
+    func updateUIView(_ view: PageZoomScrollView, context: Context) {
+        view.onPaywall = onPaywall
+        view.setPage(image, showsWatermark: showsPaywallWatermark)
+    }
+}
+
+private final class PageZoomScrollView: UIScrollView, UIScrollViewDelegate {
+    var onPaywall: (() -> Void)?
+    private let imageView = UIImageView()
+    private var watermarkHost: UIHostingController<AnyView>?
+    private var pageImage: UIImage?
+    private var showsWatermark = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = 1
+        maximumZoomScale = 6
+        bouncesZoom = true
+        bounces = true
+        alwaysBounceHorizontal = false
+        alwaysBounceVertical = false
+        showsHorizontalScrollIndicator = true
+        showsVerticalScrollIndicator = true
+        indicatorStyle = .black
+        contentInsetAdjustmentBehavior = .never
+        backgroundColor = .clear
+        clipsToBounds = true
+        imageView.isUserInteractionEnabled = true
+        imageView.contentMode = .scaleAspectFit
+        addSubview(imageView)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(zoomAtTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setPage(_ image: UIImage, showsWatermark: Bool) {
+        let imageChanged = !samePage(image)
+        let watermarkChanged = self.showsWatermark != showsWatermark
+        pageImage = image
+        self.showsWatermark = showsWatermark
+        if imageChanged {
+            imageView.image = image
+            setZoomScale(1, animated: false)
+            setNeedsLayout()
         }
-        let ratio = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
-        return CGSize(width: imageSize.width * ratio, height: imageSize.height * ratio)
+        if imageChanged || watermarkChanged || (showsWatermark && watermarkHost == nil) {
+            updateWatermark()
+        }
+    }
+
+    private func samePage(_ image: UIImage) -> Bool {
+        if let current = imageView.image?.cgImage, let next = image.cgImage {
+            return current === next
+        }
+        return imageView.image?.size == image.size && imageView.image != nil
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard zoomScale <= 1.01 else {
+            pinSmallContent()
+            return
+        }
+        let fit = fitted(imageView.image?.size ?? .zero, in: bounds.size)
+        guard fit.width > 1, fit.height > 1 else { return }
+        if abs(imageView.bounds.width - fit.width) > 0.5 || abs(imageView.bounds.height - fit.height) > 0.5 {
+            imageView.frame = CGRect(origin: .zero, size: fit)
+            contentSize = fit
+            watermarkHost?.view.frame = CGRect(origin: .zero, size: fit)
+            if showsWatermark, watermarkHost == nil { updateWatermark() }
+        }
+        pinSmallContent()
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        pinSmallContent()
+    }
+
+    func claimsHorizontalPan(velocityX: CGFloat) -> Bool {
+        if zoomScale > 1.01 { return true }
+        let room = contentSize.width - bounds.width
+        guard room > 2 else { return false }
+        if velocityX > 0 { return contentOffset.x > 1 }
+        if velocityX < 0 { return contentOffset.x < room - 1 }
+        return false
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer == panGestureRecognizer, zoomScale <= 1.01 {
+            let velocity = panGestureRecognizer.velocity(in: self)
+            if abs(velocity.x) > abs(velocity.y), !claimsHorizontalPan(velocityX: velocity.x) {
+                return false
+            }
+            if abs(velocity.y) >= abs(velocity.x), contentSize.height <= bounds.height + 2 {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    @objc private func zoomAtTap(_ gesture: UITapGestureRecognizer) {
+        if zoomScale > 1.01 {
+            setZoomScale(1, animated: true)
+            return
+        }
+        let point = gesture.location(in: imageView)
+        let factor: CGFloat = 2.5
+        let size = CGSize(width: bounds.width / factor, height: bounds.height / factor)
+        zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
+    }
+
+    private func pinSmallContent() {
+        var frame = imageView.frame
+        let spareWidth = bounds.width - frame.width
+        let spareHeight = bounds.height - frame.height
+        let origin = CGPoint(x: spareWidth > 0 ? spareWidth / 2 : 0, y: spareHeight > 0 ? spareHeight / 2 : 0)
+        guard abs(frame.origin.x - origin.x) > 0.5 || abs(frame.origin.y - origin.y) > 0.5 else { return }
+        frame.origin = origin
+        imageView.frame = frame
+    }
+
+    private func updateWatermark() {
+        watermarkHost?.view.removeFromSuperview()
+        watermarkHost = nil
+        guard showsWatermark, imageView.bounds.width > 1 else { return }
+        let size = imageView.bounds.size
+        let host = UIHostingController(rootView: AnyView(
+            PaywallWatermarkBadge(canvasSize: size, onClose: { [weak self] in
+                self?.onPaywall?()
+            })
+        ))
+        host.view.backgroundColor = .clear
+        host.view.frame = CGRect(origin: .zero, size: size)
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.addSubview(host.view)
+        watermarkHost = host
+    }
+
+    private func fitted(_ imageSize: CGSize, in bounds: CGSize) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0 else { return .zero }
+        let width = bounds.width
+        let height = imageSize.height * (width / imageSize.width)
+        return CGSize(width: width, height: max(height, 1))
+    }
+}
+
+final class DocumentPagingView: UIScrollView, UIScrollViewDelegate {
+    var onPageChange: (Int) -> Void = { _ in }
+    var onPaywall: (() -> Void)?
+    private var pageViews: [PageZoomScrollView] = []
+    private var pageImages: [UIImage] = []
+    private var laidOutSize: CGSize = .zero
+    private var showsWatermark = false
+    private var requestedPage = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        isPagingEnabled = true
+        bounces = true
+        alwaysBounceHorizontal = true
+        alwaysBounceVertical = false
+        showsHorizontalScrollIndicator = true
+        showsVerticalScrollIndicator = false
+        indicatorStyle = .black
+        contentInsetAdjustmentBehavior = .never
+        backgroundColor = .white
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setPages(_ images: [UIImage], showsWatermark: Bool) {
+        let sameImages = images.count == pageImages.count && zip(images, pageImages).allSatisfy { left, right in
+            if let a = left.cgImage, let b = right.cgImage { return a === b }
+            return left.size == right.size
+        }
+        guard !sameImages || showsWatermark != self.showsWatermark else { return }
+        pageImages = images
+        self.showsWatermark = showsWatermark
+        pageViews.forEach { $0.removeFromSuperview() }
+        pageViews = images.map { image in
+            let page = PageZoomScrollView()
+            page.onPaywall = { [weak self] in self?.onPaywall?() }
+            page.setPage(image, showsWatermark: showsWatermark)
+            addSubview(page)
+            return page
+        }
+        laidOutSize = .zero
+        setNeedsLayout()
+    }
+
+    func go(to index: Int) {
+        requestedPage = index
+        guard bounds.width > 1, !pageViews.isEmpty else { return }
+        let clamped = min(max(index, 0), pageViews.count - 1)
+        let x = bounds.width * CGFloat(clamped)
+        guard abs(contentOffset.x - x) > 1 else { return }
+        setContentOffset(CGPoint(x: x, y: 0), animated: false)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = bounds.size
+        guard size.width > 1, size.height > 1, !pageViews.isEmpty else { return }
+        guard size != laidOutSize else { return }
+        laidOutSize = size
+        contentSize = CGSize(width: size.width * CGFloat(pageViews.count), height: size.height)
+        for (index, page) in pageViews.enumerated() {
+            page.frame = CGRect(x: size.width * CGFloat(index), y: 0, width: size.width, height: size.height)
+        }
+        let clamped = min(max(requestedPage, 0), pageViews.count - 1)
+        contentOffset = CGPoint(x: size.width * CGFloat(clamped), y: 0)
+        flashScrollIndicators()
+        pageViews.forEach { $0.flashScrollIndicators() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { reportPage() }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { reportPage() }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer == panGestureRecognizer else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        let velocity = panGestureRecognizer.velocity(in: self)
+        if abs(velocity.y) > abs(velocity.x) { return false }
+        let index = currentIndex
+        if pageViews.indices.contains(index), pageViews[index].claimsHorizontalPan(velocityX: velocity.x) {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    private var currentIndex: Int {
+        guard bounds.width > 1 else { return 0 }
+        return min(max(Int(round(contentOffset.x / bounds.width)), 0), max(pageViews.count - 1, 0))
+    }
+
+    private func reportPage() {
+        onPageChange(currentIndex)
     }
 }
 

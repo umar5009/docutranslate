@@ -1,4 +1,6 @@
 import Foundation
+import PDFKit
+import SwiftUI
 import UIKit
 import UserNotifications
 
@@ -13,6 +15,8 @@ struct SavedDocumentReminder: Identifiable, Hashable {
     var includeDate: Bool
     var route: String?
     var email: String
+    var documentText: String
+    var sourceDocumentID: String
 }
 
 struct ReminderDelivery: Identifiable {
@@ -26,6 +30,7 @@ struct ReminderDelivery: Identifiable {
 enum ReminderScheduleError: LocalizedError {
     case past
     case noPages
+    case noSignature
     case permission
     case export
 
@@ -35,6 +40,8 @@ enum ReminderScheduleError: LocalizedError {
             return "Pick a date and time that is still ahead."
         case .noPages:
             return "There is no page to attach to this reminder."
+        case .noSignature:
+            return "Save a signature in Sign & Stamp first. A signature is not invented."
         case .permission:
             return "Notifications are off. Turn them on in Settings to get this alert."
         case .export:
@@ -43,15 +50,28 @@ enum ReminderScheduleError: LocalizedError {
     }
 }
 
+struct ReminderPreparedFile: Identifiable {
+    let id: String
+    var pages: [UIImage]
+    var title: String
+    var route: String?
+    var email: String
+    var summary: String
+    var documentID: UUID
+    var includeMarks: Bool
+}
+
 @MainActor
 final class DocumentReminderService: ObservableObject {
     static let shared = DocumentReminderService()
 
     @Published var delivery: ReminderDelivery?
+    @Published var prepared: ReminderPreparedFile?
     @Published var deliveryError: String?
     @Published private(set) var saved: [SavedDocumentReminder] = []
 
     private let storeKey = "documentActionReminders"
+    private var showingPreviewID: String?
     private init() {
         saved = load().map(Self.display)
     }
@@ -67,6 +87,7 @@ final class DocumentReminderService: ObservableObject {
         includeDate: Bool,
         route: String?,
         email: String,
+        sourceDocumentID: UUID? = nil,
         replacing existingID: String? = nil
     ) async throws {
         guard fireAt.timeIntervalSinceNow > 30 else { throw ReminderScheduleError.past }
@@ -76,6 +97,13 @@ final class DocumentReminderService: ObservableObject {
 
         let id = UUID().uuidString
         let pageNames = try saveOriginalPages(pages, id: id)
+        let signatureName: String?
+        do {
+            signatureName = try saveSignatureSnapshot(id: id, required: sign)
+        } catch {
+            deleteFiles(id: id, pageFileNames: pageNames, fileName: "\(id).pdf")
+            throw error
+        }
         let destination = try remindersDirectory().appendingPathComponent(id).appendingPathExtension("pdf")
 
         let record = StoredReminder(
@@ -90,7 +118,9 @@ final class DocumentReminderService: ObservableObject {
             email: email,
             fileName: destination.lastPathComponent,
             pageFileNames: pageNames,
-            documentText: documentText
+            documentText: documentText,
+            signatureFileName: signatureName,
+            sourceDocumentID: sourceDocumentID?.uuidString
         )
         let content = UNMutableNotificationContent()
         content.title = title
@@ -115,6 +145,14 @@ final class DocumentReminderService: ObservableObject {
         }
         save(all)
         saved = all.map(Self.display)
+        AppAnalytics.log("reminder_scheduled", [
+            "action": Self.actionLabel(record),
+            "route": route ?? "notify",
+            "sign": sign ? "true" : "false",
+            "stamp": stamp ? "true" : "false",
+            "date": includeDate ? "true" : "false",
+            "replaced": existingID == nil ? "false" : "true"
+        ])
         if let previous {
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [previous.id])
             deleteFiles(previous)
@@ -130,6 +168,7 @@ final class DocumentReminderService: ObservableObject {
         all.removeAll { $0.id == id }
         save(all)
         saved = all.map(Self.display)
+        AppAnalytics.log("reminder_cancelled")
     }
 
     private func deleteFiles(_ record: StoredReminder) {
@@ -140,38 +179,103 @@ final class DocumentReminderService: ObservableObject {
         let folder = remindersDirectoryURL()
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(fileName))
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id).appendingPathExtension("ready.pdf"))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id)-signature.png"))
         for name in pageFileNames {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
 
     func beginDelivery(id: String) async {
-        guard delivery?.id != id else { return }
+        guard showingPreviewID != id, prepared?.id != id else { return }
         guard let record = load().first(where: { $0.id == id }) else { return }
         let source = sourcePages(for: record)
         guard !source.isEmpty else {
             deliveryError = "The prepared document for this reminder is no longer on this iPhone."
+            AppAnalytics.log("reminder_delivery_failed", ["reason": "missing_pages", "route": record.route ?? "notify"])
+            NotificationCenter.default.post(name: .openRemindersTab, object: nil)
             return
         }
-        let prepared = marked(
-            source,
-            sign: record.sign,
-            stamp: record.stamp,
-            includeDate: record.includeDate,
-            on: Date()
-        )
-        do {
-            let exported = try await exportReadyFile(record: record, pages: prepared)
-            delivery = ReminderDelivery(
-                id: record.id,
-                fileURL: exported,
-                title: record.title,
-                route: record.route,
-                email: record.email
-            )
-        } catch {
-            deliveryError = error.localizedDescription
+        let base = source.map(flattened)
+        guard let marked = markedPages(base, record: record) else {
+            deliveryError = "This reminder needs a saved signature. Edit it in Reminders and save a signature first. The original file was not sent."
+            AppAnalytics.log("reminder_delivery_failed", ["reason": "missing_signature", "route": record.route ?? "notify"])
+            NotificationCenter.default.post(name: .openRemindersTab, object: nil)
+            return
         }
+        if record.sign || record.stamp || record.includeDate, !pageChanged(base.last, marked.last) {
+            deliveryError = "The signature, stamp, or date could not be placed on the last page. The original file was not sent."
+            AppAnalytics.log("reminder_delivery_failed", ["reason": "marks_missing", "route": record.route ?? "notify"])
+            NotificationCenter.default.post(name: .openRemindersTab, object: nil)
+            return
+        }
+        NotificationCenter.default.post(name: .openRemindersTab, object: nil)
+        let item = ReminderPreparedFile(
+            id: record.id,
+            pages: marked,
+            title: record.title,
+            route: record.route,
+            email: record.email,
+            summary: summaryLine(record),
+            documentID: UUID(uuidString: record.sourceDocumentID ?? "") ?? UUID(uuidString: record.id) ?? UUID(),
+            includeMarks: record.sign || record.stamp || record.includeDate
+        )
+        showingPreviewID = id
+        AppAnalytics.log("reminder_ready", [
+            "route": record.route ?? "notify",
+            "sign": record.sign ? "true" : "false",
+            "stamp": record.stamp ? "true" : "false",
+            "date": record.includeDate ? "true" : "false"
+        ])
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        if let presenter = topViewController() {
+            let host = UIHostingController(rootView: ReminderPreparedView(item: item))
+            host.modalPresentationStyle = .fullScreen
+            presenter.present(host, animated: true)
+        } else {
+            prepared = item
+        }
+    }
+
+    func didClosePreview(id: String) {
+        if showingPreviewID == id { showingPreviewID = nil }
+        if prepared?.id == id { prepared = nil }
+    }
+
+    private func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let root = scene?.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene?.windows.first?.rootViewController
+        var top = root
+        while let next = top?.presentedViewController { top = next }
+        return top
+    }
+
+    func renderedShareFile(pages: [UIImage], title: String) throws -> URL {
+        let doc = PDFDocument()
+        for image in pages {
+            let fitted = a4Page(image)
+            guard let page = PDFPage(image: fitted) else { throw ReminderScheduleError.export }
+            doc.insert(page, at: doc.pageCount)
+        }
+        let safe = title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (safe.isEmpty ? "Document" : safe)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Signed \(name)")
+            .appendingPathExtension("pdf")
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        guard doc.write(to: url), FileManager.default.fileExists(atPath: url.path) else {
+            throw ReminderScheduleError.export
+        }
+        return url
+    }
+
+    func pages(for id: String) -> [UIImage] {
+        guard let record = load().first(where: { $0.id == id }) else { return [] }
+        return sourcePages(for: record)
     }
 
     static func parseWhen(_ text: String) -> Date? {
@@ -212,43 +316,112 @@ final class DocumentReminderService: ObservableObject {
             action = "The \(parts.joined(separator: ", ")) copy is ready"
         }
         if route == "whatsapp" {
-            return "\(action). Tap to open WhatsApp and send it."
+            return "\(action). Tap to review the last page, then send that copy on WhatsApp."
         }
         if route == "email" {
-            return "\(action). Tap to open Mail and send it."
+            return "\(action). Tap to review the last page, then email that copy."
         }
         if !note.isEmpty { return note }
         return "\(action)."
     }
 
-    private func marked(_ pages: [UIImage], sign: Bool, stamp: Bool, includeDate: Bool, on date: Date) -> [UIImage] {
-        guard sign || stamp || includeDate, let last = pages.indices.last else { return pages }
+    private func markedPages(_ pages: [UIImage], record: StoredReminder) -> [UIImage]? {
+        guard record.sign || record.stamp || record.includeDate, let last = pages.indices.last else { return pages }
         let service = SignStampService.shared
         var signature: PlacedOverlay?
         var stampOverlay: PlacedOverlay?
         var dateOverlay: PlacedOverlay?
-        if sign, let image = service.loadSavedSignatures().first?.image {
-            signature = PlacedOverlay(image: image, centerX: 0.72, centerY: 0.80, relativeWidth: 0.28)
+        if record.sign {
+            guard let image = signatureImage(for: record) else { return nil }
+            signature = PlacedOverlay(image: image, centerX: 0.72, centerY: 0.78, relativeWidth: 0.36)
         }
-        if stamp, let style = StampStyle.presets.first(where: { $0.0 == "Approved" })?.1 {
+        if record.stamp, let style = StampStyle.presets.first(where: { $0.0 == "Approved" })?.1 {
             stampOverlay = PlacedOverlay(
                 image: service.makeStamp(text: "Approved", style: style),
                 centerX: 0.28,
-                centerY: 0.78,
-                relativeWidth: 0.28
+                centerY: 0.76,
+                relativeWidth: 0.36
             )
         }
-        if includeDate {
+        if record.includeDate {
             dateOverlay = PlacedOverlay(
-                image: service.makeDateLine(date: date),
-                centerX: 0.72,
-                centerY: 0.91,
-                relativeWidth: 0.34
+                image: service.makeDateLine(date: Date()),
+                centerX: 0.62,
+                centerY: 0.90,
+                relativeWidth: 0.46
             )
         }
-        return pages.enumerated().map { index, page in
-            guard index == last else { return page }
-            return service.composite(base: page, signature: signature, stamp: stampOverlay, date: dateOverlay)
+        let base = withMarkPanel(pages[last])
+        let composited = service.composite(base: base, signature: signature, stamp: stampOverlay, date: dateOverlay)
+        var result = pages
+        result[last] = composited
+        return result
+    }
+
+    private func summaryLine(_ record: StoredReminder) -> String {
+        var parts: [String] = []
+        if record.sign { parts.append("your signature") }
+        if record.stamp { parts.append("an Approved stamp") }
+        if record.includeDate { parts.append("today's date") }
+        if parts.isEmpty { return "This is the document saved with this reminder." }
+        return "The last page includes \(parts.joined(separator: ", ")). Send this copy."
+    }
+
+    private func signatureImage(for record: StoredReminder) -> UIImage? {
+        if let name = record.signatureFileName {
+            let url = remindersDirectoryURL().appendingPathComponent(name)
+            if let image = UIImage(contentsOfFile: url.path) { return image }
+        }
+        return SignStampService.shared.loadSavedSignatures().first?.image
+    }
+
+    private func saveSignatureSnapshot(id: String, required: Bool) throws -> String? {
+        guard required else { return nil }
+        guard let image = SignStampService.shared.loadSavedSignatures().first?.image,
+              let data = image.pngData() else {
+            throw ReminderScheduleError.noSignature
+        }
+        let name = "\(id)-signature.png"
+        try data.write(to: try remindersDirectory().appendingPathComponent(name), options: .atomic)
+        return name
+    }
+
+    private func withMarkPanel(_ image: UIImage) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(image.scale, 1)
+        format.opaque = true
+        let size = image.size
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+            image.draw(in: CGRect(origin: .zero, size: size))
+            let panel = CGRect(
+                x: size.width * 0.06,
+                y: size.height * 0.68,
+                width: size.width * 0.88,
+                height: size.height * 0.28
+            )
+            UIColor(red: 1, green: 0.97, blue: 0.88, alpha: 0.94).setFill()
+            UIBezierPath(roundedRect: panel, cornerRadius: size.width * 0.02).fill()
+        }
+    }
+
+    private func a4Page(_ image: UIImage) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let size = CGSize(width: 595, height: 842)
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+            let margin: CGFloat = 20
+            let maxW = size.width - margin * 2
+            let maxH = size.height - margin * 2
+            let scale = min(maxW / max(image.size.width, 1), maxH / max(image.size.height, 1))
+            let width = image.size.width * scale
+            let height = image.size.height * scale
+            let origin = CGPoint(x: (size.width - width) / 2, y: (size.height - height) / 2)
+            image.draw(in: CGRect(origin: origin, size: CGSize(width: width, height: height)))
         }
     }
 
@@ -265,6 +438,8 @@ final class DocumentReminderService: ObservableObject {
         var fileName: String
         var pageFileNames: [String]?
         var documentText: String?
+        var signatureFileName: String?
+        var sourceDocumentID: String?
     }
 
     private func saveOriginalPages(_ pages: [UIImage], id: String) throws -> [String] {
@@ -289,28 +464,25 @@ final class DocumentReminderService: ObservableObject {
         return DocumentProcessor.shared.renderPages(from: pdf)
     }
 
-    private func exportReadyFile(record: StoredReminder, pages: [UIImage]) async throws -> URL {
-        let english = Language.english
-        let document = TranslatedDocument(
-            fileName: record.title,
-            originalLanguage: english,
-            targetLanguage: english,
-            documentType: .pdf,
-            translatedText: record.documentText ?? "",
-            originalText: record.documentText ?? "",
-            pageCount: max(pages.count, 1),
-            wasSigned: true,
-            brandingRemoved: true
-        )
-        let exported = try await ExportService.shared.makeShareFile(document: document, images: pages)
-        let destination = try remindersDirectory()
-            .appendingPathComponent(record.id)
-            .appendingPathExtension("ready.pdf")
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
+    private func flattened(_ image: UIImage) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(image.scale, 1)
+        format.opaque = true
+        let size = image.size
+        guard size.width > 1, size.height > 1 else { return image }
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+            image.draw(in: CGRect(origin: .zero, size: size))
         }
-        try FileManager.default.copyItem(at: exported, to: destination)
-        return destination
+    }
+
+    private func pageChanged(_ before: UIImage?, _ after: UIImage?) -> Bool {
+        guard let before, let after else { return false }
+        if before === after { return false }
+        let left = before.jpegData(compressionQuality: 0.4)
+        let right = after.jpegData(compressionQuality: 0.4)
+        return left != right
     }
 
     private static func display(_ record: StoredReminder) -> SavedDocumentReminder {
@@ -324,7 +496,9 @@ final class DocumentReminderService: ObservableObject {
             stamp: record.stamp,
             includeDate: record.includeDate,
             route: record.route,
-            email: record.email
+            email: record.email,
+            documentText: record.documentText ?? "",
+            sourceDocumentID: record.sourceDocumentID ?? ""
         )
     }
 

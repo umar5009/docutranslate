@@ -81,6 +81,32 @@ enum AppAnalytics {
         #endif
     }
 
+    /// One pair of events for every paid product. Filter Firebase on
+    /// `docutranslate_paywall_purchase_success` and `docutranslate_paywall_purchase_failed`.
+    static func paywall(
+        _ outcome: String,
+        product: String,
+        source: String,
+        price: String,
+        reason: String = ""
+    ) {
+        var params: [String: Any] = [
+            "product": product,
+            "source": source,
+            "price": price,
+            "result": outcome
+        ]
+        if !reason.isEmpty { params["reason"] = reason }
+        let name: String
+        switch outcome {
+        case "shown": name = "paywall_shown"
+        case "started": name = "paywall_purchase_started"
+        case "success": name = "paywall_purchase_success"
+        default: name = "paywall_purchase_failed"
+        }
+        log(name, params)
+    }
+
     static func screen(_ name: String) {
         log("screen_view", ["screen_name": name])
         guard isConfigured else { return }

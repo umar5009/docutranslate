@@ -30,6 +30,8 @@ enum FirebaseDocumentAI {
 
         #if canImport(FirebaseAI) && canImport(FirebaseCore)
         guard FirebaseApp.app() != nil else { return nil }
+        let charged = await AICreditStore.shared.spend()
+        guard charged else { return nil }
         do {
             let model = FirebaseAI.firebaseAI().generativeModel(
                 modelName: "gemini-3.8-flash",
@@ -37,9 +39,13 @@ enum FirebaseDocumentAI {
             )
             let response = try await model.generateContent(trimmed)
             let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard text.count >= 8 else { return nil }
+            guard text.count >= 8 else {
+                await AICreditStore.shared.refundOne()
+                return nil
+            }
             return text
         } catch {
+            await AICreditStore.shared.refundOne()
             return nil
         }
         #else

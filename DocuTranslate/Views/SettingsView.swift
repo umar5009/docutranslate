@@ -14,6 +14,8 @@ struct SettingsView: View {
     @State private var targetLanguage = Language.all.first(where: { $0.code == "pl" })!
     @State private var showAbout = false
     @ObservedObject private var push = PushNotificationService.shared
+    @ObservedObject private var credits = AICreditStore.shared
+    @State private var showCredits = false
 
     private var notificationsBinding: Binding<Bool> {
         Binding(
@@ -119,6 +121,23 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Button {
+                        AppAnalytics.tap("settings_ai_credits")
+                        showCredits = true
+                    } label: {
+                        SettingsRow(
+                            icon: "sparkles",
+                            iconColor: .purple,
+                            title: "AI answers",
+                            value: credits.balanceLabel
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } footer: {
+                    Text("The first \(AICreditStore.starterCredits) AI answers are included. \(AICreditStore.creditsPerPurchase) more are \(credits.priceText). Sign, stamp, convert, and reminders do not use a credit.")
+                }
+
+                Section {
                     Toggle(isOn: notificationsBinding) {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
@@ -207,6 +226,9 @@ struct SettingsView: View {
                     showAutoDetect: false,
                     autoDetect: .constant(false)
                 )
+            }
+            .sheet(isPresented: $showCredits) {
+                AICreditPaymentSheet(source: "settings")
             }
             .sheet(isPresented: $showAbout) {
                 AboutView()

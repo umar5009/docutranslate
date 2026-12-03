@@ -83,6 +83,10 @@ struct SignStampEditorView: View {
             .onAppear {
                 savedSignatures = service.loadSavedSignatures()
                 savedStamps = service.loadSavedStamps()
+                if signatureImage == nil, let saved = savedSignatures.first?.image {
+                    signatureImage = saved
+                    selectedOverlay = .signature
+                }
                 refreshStampPreview()
                 refreshDatePreview()
                 refreshSignatureLinePreview()
@@ -479,10 +483,10 @@ struct SignStampEditorView: View {
                         .frame(width: 44)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Draw Signature")
+                        Text(savedSignatures.isEmpty ? "Draw Signature" : "Draw a new signature")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.primary)
-                        Text("Opens full-screen signing pad")
+                        Text(savedSignatures.isEmpty ? "It is saved and used on the next document" : "Your saved signature is already on this page")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }

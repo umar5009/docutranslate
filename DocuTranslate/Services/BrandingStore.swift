@@ -65,6 +65,21 @@ final class BrandingStore: ObservableObject {
         return ids.count >= freeDocumentLimit
     }
 
+    nonisolated static func documentForShare(id: UUID, fileName: String, text: String, marked: Bool) -> TranslatedDocument {
+        let english = Language.english
+        return TranslatedDocument(
+            id: id,
+            fileName: fileName,
+            originalLanguage: english,
+            targetLanguage: english,
+            documentType: .pdf,
+            translatedText: text,
+            originalText: text,
+            wasSigned: marked ? true : nil,
+            brandingRemoved: hasRemovedTag(for: id)
+        )
+    }
+
     nonisolated static func showsPaywallWatermark(for document: TranslatedDocument) -> Bool {
         if document.brandingRemoved == true || hasRemovedTag(for: document.id) { return false }
         let acted = document.wasEdited == true || document.wasSigned == true
@@ -110,11 +125,20 @@ final class BrandingStore: ObservableObject {
         }
         guard let product else {
             logPay("pay_product_unavailable", source: source)
+            AppAnalytics.paywall("unavailable", product: Self.productID, source: source, price: priceText, reason: "product_unavailable")
             throw BrandingPurchaseError.productUnavailable
         }
 
         logPay("pay_purchase_started", source: source)
-        let result = try await product.purchase()
+        AppAnalytics.paywall("started", product: Self.productID, source: source, price: priceText)
+        let result: Product.PurchaseResult
+        do {
+            result = try await product.purchase()
+        } catch {
+            logPay("pay_purchase_failed", source: source, extra: ["reason": "storekit"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "storekit")
+            throw error
+        }
         switch result {
         case .success(let verification):
             let transaction = try checkVerified(verification, source: source)
@@ -122,14 +146,18 @@ final class BrandingStore: ObservableObject {
             await transaction.finish()
             logPay("branding_removed", source: source)
             logPay("pay_purchase_success", source: source)
+            AppAnalytics.paywall("success", product: Self.productID, source: source, price: priceText)
         case .userCancelled:
             logPay("pay_purchase_discarded", source: source)
+            AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
             throw BrandingPurchaseError.cancelled
         case .pending:
             logPay("pay_purchase_pending", source: source)
+            AppAnalytics.paywall("pending", product: Self.productID, source: source, price: priceText, reason: "pending")
             throw BrandingPurchaseError.pending
         @unknown default:
             logPay("pay_purchase_failed", source: source, extra: ["reason": "unknown"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "unknown")
             throw BrandingPurchaseError.failed
         }
     }
@@ -159,6 +187,7 @@ final class BrandingStore: ObservableObject {
         switch result {
         case .unverified:
             logPay("pay_purchase_failed", source: source, extra: ["reason": "unverified"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "unverified")
             throw BrandingPurchaseError.failed
         case .verified(let value):
             return value
@@ -167,9 +196,9 @@ final class BrandingStore: ObservableObject {
 
     private func listenForTransactions() async {
         for await result in Transaction.updates {
-            if let transaction = try? checkVerified(result) {
-                await transaction.finish()
-            }
+            guard case .verified(let transaction) = result else { continue }
+            guard transaction.productID == Self.productID else { continue }
+            await transaction.finish()
         }
     }
 }
@@ -292,6 +321,7 @@ struct RemoveTagPaymentSheet: View {
                 "price": store.priceText,
                 "source": "sheet"
             ])
+            AppAnalytics.paywall("shown", product: BrandingStore.productID, source: "sheet", price: store.priceText)
         }
     }
 

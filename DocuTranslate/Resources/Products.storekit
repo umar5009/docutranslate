@@ -17,6 +17,21 @@
       "productID" : "com.docutranslate.ios.remove_branding",
       "referenceName" : "Remove Document Tag",
       "type" : "Consumable"
+    },
+    {
+      "displayPrice" : "0.99",
+      "familyShareable" : false,
+      "internalID" : "C1D5A21E4B7F4C0A2F4E9B50",
+      "localizations" : [
+        {
+          "description" : "Adds 20 AI document answers. Sign, stamp, convert, and reminders stay available without a credit.",
+          "displayName" : "20 AI Answers",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.docutranslate.ios.ai_credits",
+      "referenceName" : "20 AI Answers",
+      "type" : "Consumable"
     }
   ],
   "settings" : {

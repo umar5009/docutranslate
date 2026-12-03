@@ -144,7 +144,8 @@ struct ConvertView: View {
                             showSignStampEditor = true
                         }
                     },
-                    onPagesUpdated: { vm.pages = $0 }
+                    onPagesUpdated: { vm.pages = $0 },
+                    documentID: vm.processedDocument?.id
                 ) {
                     summaryBriefing = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {

@@ -241,13 +241,15 @@ class SignStampService {
     }
 
     func saveSignature(_ image: UIImage, name: String = "My Signature") {
-        guard let data = image.pngData() else { return }
+        let stored = image.downscaled(maxSide: 640)
+        guard let data = stored.pngData() else { return }
         var items = loadSavedSignatures()
+        if items.contains(where: { $0.imageData == data }) { return }
         items.insert(SavedSignature(name: name, imageData: data), at: 0)
         if items.count > 5 { items = Array(items.prefix(5)) }
-        if let encoded = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(encoded, forKey: savedSignaturesKey)
-        }
+        guard let encoded = try? JSONEncoder().encode(items) else { return }
+        UserDefaults.standard.set(encoded, forKey: savedSignaturesKey)
+        AppAnalytics.log("signature_saved", ["count": items.count])
     }
 
     func deleteSavedSignature(id: UUID) {

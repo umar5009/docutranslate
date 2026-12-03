@@ -497,6 +497,7 @@ struct ScanTranslateView: View {
                         }
                     },
                     onPagesUpdated: { vm.applyRenderedPages($0, signed: true) },
+                    documentID: vm.session.id,
                     onEdit: {
                         summaryBriefing = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
