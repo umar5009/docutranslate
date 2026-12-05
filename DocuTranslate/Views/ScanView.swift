@@ -66,12 +66,12 @@ struct ScanView: View {
                         vm.showScanner = false
                         Task {
                             guard !images.isEmpty else { return }
+                            let start = vm.session.pages.count
                             vm.beginImport()
                             for image in images {
                                 await vm.addPage(image: image, alreadyFramed: true)
                             }
-                            vm.editorTab = .filters
-                            vm.revealEditor()
+                            await vm.revealEditorThenCrop(at: start)
                         }
                     },
                     onImportNext: { images, kind in
@@ -97,7 +97,7 @@ struct ScanView: View {
                 guard !shown, waitingForImportedPage else { return }
                 waitingForImportedPage = false
                 guard vm.photoPickerItems.isEmpty, !vm.session.pages.isEmpty else { return }
-                vm.revealEditor()
+                Task { await vm.revealEditorThenCrop(at: vm.currentPageIndex ?? 0) }
             }
             .sheet(isPresented: $vm.showFilePicker, onDismiss: {
                 guard waitingForImportedPage else { return }
@@ -107,14 +107,14 @@ struct ScanView: View {
                     return
                 }
                 guard !vm.session.pages.isEmpty else { return }
-                vm.revealEditor()
+                Task { await vm.revealEditorThenCrop(at: vm.currentPageIndex ?? 0) }
             }) {
                 DocumentPickerView(vm: nil, onURL: { url in
                     fileImportStarted = true
                     Task { await vm.addFromFile(url: url) }
                 })
             }
-            .sheet(isPresented: $vm.showCropEditor) {
+            .fullScreenCover(isPresented: $vm.showCropEditor) {
                 if let idx = vm.editingPageIndex {
                     CropEditorView(vm: vm, pageIndex: idx)
                 }

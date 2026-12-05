@@ -15,6 +15,12 @@ struct HistoryView: View {
     @State private var pendingShare: PendingProtectedShare?
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
+    @State private var showNewFolder = false
+    @State private var newFolderName = ""
+    @State private var folderToRename: DocumentFolder?
+    @State private var renameFolderName = ""
+    @State private var folderToDelete: DocumentFolder?
+    @State private var documentPendingMove: TranslatedDocument?
 
     enum HistoryLibrary: String, CaseIterable {
         case normal = "Normal Docs"
@@ -75,6 +81,15 @@ struct HistoryView: View {
         }
     }
 
+    private var looseLibraryDocuments: [TranslatedDocument] {
+        libraryDocuments.filter { $0.folderID == nil }
+    }
+
+    private var visibleFolders: [DocumentFolder] {
+        guard !searchText.isEmpty else { return appState.folders }
+        return appState.folders.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
     private var typeChoices: Set<HistoryFilter> { [.pdf, .word, .scanned] }
 
     private var activeFilterCount: Int { selectedDates.count + selectedKinds.count }
@@ -85,8 +100,26 @@ struct HistoryView: View {
         return names.joined(separator: ", ")
     }
 
-    private var filteredDocuments: [TranslatedDocument] {
-        var docs = libraryDocuments
+    private var rootDocuments: [TranslatedDocument] {
+        scopedDocuments(folderID: nil, includeFiled: !searchText.isEmpty, respectLibrary: true)
+    }
+
+    private func folderDocuments(_ folderID: UUID) -> [TranslatedDocument] {
+        scopedDocuments(folderID: folderID, includeFiled: true, respectLibrary: false)
+    }
+
+    private func scopedDocuments(folderID: UUID?, includeFiled: Bool, respectLibrary: Bool) -> [TranslatedDocument] {
+        var docs = appState.recentDocuments
+        if respectLibrary {
+            docs = docs.filter { document in
+                library == .secured ? document.requiresFaceID == true : document.requiresFaceID != true
+            }
+        }
+        if let folderID {
+            docs = docs.filter { $0.folderID == folderID }
+        } else if !includeFiled {
+            docs = docs.filter { $0.folderID == nil }
+        }
         if !selectedDates.isEmpty {
             docs = docs.filter { document in
                 selectedDates.contains(where: { $0.includes(document.createdAt) })
@@ -104,7 +137,6 @@ struct HistoryView: View {
         if selectedKinds.contains(.favorites) {
             docs = docs.filter { $0.isFavorite }
         }
-
         if !searchText.isEmpty {
             docs = docs.filter {
                 $0.fileName.localizedCaseInsensitiveContains(searchText) ||
@@ -113,6 +145,15 @@ struct HistoryView: View {
             }
         }
         return docs
+    }
+
+    private func folderCount(_ folderID: UUID) -> Int {
+        appState.recentDocuments.filter { $0.folderID == folderID }.count
+    }
+
+    private func folderName(for document: TranslatedDocument) -> String? {
+        guard let folderID = document.folderID else { return nil }
+        return appState.folders.first { $0.id == folderID }?.name
     }
 
     private func matches(_ filter: HistoryFilter, _ document: TranslatedDocument) -> Bool {
@@ -126,15 +167,12 @@ struct HistoryView: View {
         }
     }
 
-    private var groupedDocuments: [HistoryDayGroup] {
-        HistoryDayGroup.groups(from: filteredDocuments)
-    }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 libraryPicker
-                if libraryDocuments.isEmpty {
+                folderBar
+                if libraryDocuments.isEmpty && appState.folders.isEmpty {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -147,15 +185,18 @@ struct HistoryView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    if !libraryDocuments.isEmpty {
+                    if searchText.isEmpty, !looseLibraryDocuments.isEmpty {
                         Button("Clear All", action: AppAnalytics.action("history_clear_all", ["library": library.rawValue]) {
-                            appState.deleteDocuments(ids: libraryDocuments.map(\.id))
+                            appState.deleteDocuments(ids: looseLibraryDocuments.map(\.id))
                         })
                         .foregroundColor(.red)
                     }
                 }
             }
             .searchable(text: $searchText, prompt: "Search documents...")
+            .navigationDestination(for: UUID.self) { folderID in
+                folderDetail(folderID)
+            }
             .sheet(isPresented: $showFilters) {
                 filterSheet
             }
@@ -182,6 +223,64 @@ struct HistoryView: View {
                 Text(shareError ?? "")
             }
         }
+        .alert("New Folder", isPresented: $showNewFolder) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") { createFolder() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Name the folder, such as My Folder. Then move the related documents into it.")
+        }
+        .alert("Rename Folder", isPresented: renamePresented) {
+            TextField("Folder name", text: $renameFolderName)
+            Button("Save") { saveRename() }
+            Button("Cancel", role: .cancel) { folderToRename = nil }
+        } message: {
+            Text("This only changes the folder name.")
+        }
+        .alert("Delete Folder?", isPresented: deletePresented) {
+            Button("Delete Folder", role: .destructive) { confirmDeleteFolder() }
+            Button("Cancel", role: .cancel) { folderToDelete = nil }
+        } message: {
+            Text("Documents in this folder stay in History and return to the main list.")
+        }
+        .sheet(item: $documentPendingMove) { document in
+            HistoryFolderMoveSheet(documentID: document.id, currentFolderID: document.folderID)
+        }
+    }
+
+    private var renamePresented: Binding<Bool> {
+        Binding(
+            get: { folderToRename != nil },
+            set: { if !$0 { folderToRename = nil } }
+        )
+    }
+
+    private var deletePresented: Binding<Bool> {
+        Binding(
+            get: { folderToDelete != nil },
+            set: { if !$0 { folderToDelete = nil } }
+        )
+    }
+
+    private func createFolder() {
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard appState.createFolder(name: name) != nil else { return }
+        AppAnalytics.tap("history_folder_create")
+        newFolderName = ""
+    }
+
+    private func saveRename() {
+        guard let folder = folderToRename else { return }
+        appState.renameFolder(id: folder.id, to: renameFolderName)
+        AppAnalytics.tap("history_folder_rename")
+        folderToRename = nil
+    }
+
+    private func confirmDeleteFolder() {
+        guard let folder = folderToDelete else { return }
+        appState.deleteFolder(id: folder.id)
+        AppAnalytics.tap("history_folder_delete")
+        folderToDelete = nil
     }
 
     private func shareDocument(_ document: TranslatedDocument) async {
@@ -315,6 +414,78 @@ struct HistoryView: View {
         .padding(.top, 10)
     }
 
+    private var folderBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Folders")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    newFolderName = ""
+                    showNewFolder = true
+                    AppAnalytics.tap("history_folder_new")
+                } label: {
+                    Label("New Folder", systemImage: "folder.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            if visibleFolders.isEmpty {
+                Text(appState.folders.isEmpty
+                     ? "Create a folder for related documents. My Folder can hold every file you move into it."
+                     : "No folders match this search.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(visibleFolders) { folder in
+                            NavigationLink(value: folder.id) {
+                                folderCard(folder)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    renameFolderName = folder.name
+                                    folderToRename = folder
+                                } label: {
+                                    Label("Rename", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    folderToDelete = folder
+                                } label: {
+                                    Label("Delete Folder", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
+    private func folderCard(_ folder: DocumentFolder) -> some View {
+        let count = folderCount(folder.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: "folder.fill")
+                .font(.title3)
+                .foregroundColor(.blue)
+            Text(folder.name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+            Text(count == 1 ? "1 document" : "\(count) documents")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .frame(width: 132, alignment: .leading)
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .cornerRadius(14)
+    }
+
     private var filterSheet: some View {
         NavigationStack {
             List {
@@ -401,38 +572,40 @@ struct HistoryView: View {
     }
 
     private var documentList: some View {
+        documentList(rootDocuments, emptyTitle: rootEmptyTitle)
+    }
+
+    private var rootEmptyTitle: String {
+        if !searchText.isEmpty || activeFilterCount > 0 {
+            return searchText.isEmpty ? "No documents match these filters" : "No results"
+        }
+        if looseLibraryDocuments.isEmpty && !appState.folders.isEmpty {
+            return "Documents you have not put in a folder appear here."
+        }
+        return "No documents yet"
+    }
+
+    private func documentList(_ documents: [TranslatedDocument], emptyTitle: String) -> some View {
         VStack(spacing: 0) {
-            if filteredDocuments.isEmpty {
+            if documents.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: documents.isEmpty && searchText.isEmpty && activeFilterCount == 0 ? "folder" : "magnifyingglass")
                         .font(.largeTitle)
                         .foregroundColor(.secondary)
-                    Text(searchText.isEmpty && activeFilterCount > 0 ? "No documents match these filters" : "No results")
+                    Text(emptyTitle)
                         .font(.headline)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
                     Spacer()
                 }
             } else {
                 List {
-                    ForEach(groupedDocuments) { group in
+                    ForEach(HistoryDayGroup.groups(from: documents)) { group in
                         Section {
                             ForEach(group.documents) { doc in
-                                HistoryRow(
-                                    document: doc,
-                                    onView: {
-                                        AppAnalytics.tap("history_open", ["file": doc.fileName])
-                                        appState.openDocument(doc)
-                                    },
-                                    onShare: {
-                                        AppAnalytics.tap("history_share", ["file": doc.fileName])
-                                        Task { await shareDocument(doc) }
-                                    }
-                                )
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                                .listRowBackground(Color.clear)
+                                documentRow(doc)
                             }
                             .onDelete { indexSet in
                                 AppAnalytics.tap("history_delete")
@@ -456,6 +629,85 @@ struct HistoryView: View {
                     }
                 }
                 .listStyle(.plain)
+            }
+        }
+    }
+
+    private func documentRow(_ document: TranslatedDocument) -> some View {
+        HistoryRow(
+            document: document,
+            folderName: folderName(for: document),
+            onView: {
+                AppAnalytics.tap("history_open", ["file": document.fileName])
+                appState.openDocument(document)
+            },
+            onShare: {
+                AppAnalytics.tap("history_share", ["file": document.fileName])
+                Task { await shareDocument(document) }
+            }
+        )
+        .contextMenu {
+            Button {
+                documentPendingMove = document
+            } label: {
+                Label("Move to Folder", systemImage: "folder")
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            Button {
+                documentPendingMove = document
+            } label: {
+                Label("Folder", systemImage: "folder")
+            }
+            .tint(.blue)
+        }
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowBackground(Color.clear)
+    }
+
+    private func folderDetail(_ folderID: UUID) -> some View {
+        let folder = appState.folders.first { $0.id == folderID }
+        let documents = folderDocuments(folderID)
+        return VStack(spacing: 0) {
+            if folder == nil {
+                VStack(spacing: 12) {
+                    Spacer()
+                    Text("This folder was deleted")
+                        .font(.headline)
+                    Spacer()
+                }
+            } else {
+                documentList(documents, emptyTitle: documents.isEmpty && searchText.isEmpty && activeFilterCount == 0
+                             ? "No documents in this folder yet. Move related files here from History."
+                             : (searchText.isEmpty ? "No documents match these filters" : "No results"))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(folder?.name ?? "Folder")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { AppAnalytics.tap("history_folder_open") }
+        .background(FolderDismissOnDelete(folderID: folderID))
+        .toolbar {
+            if let folder {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            renameFolderName = folder.name
+                            folderToRename = folder
+                        } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            folderToDelete = folder
+                        } label: {
+                            Label("Delete Folder", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
             }
         }
     }
@@ -499,10 +751,107 @@ struct HistoryDayGroup: Identifiable {
     }
 }
 
+private struct FolderDismissOnDelete: View {
+    let folderID: UUID
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Color.clear
+            .onChange(of: appState.folders.map(\.id)) { _, ids in
+                if !ids.contains(folderID) { dismiss() }
+            }
+    }
+}
+
+struct HistoryFolderMoveSheet: View {
+    let documentID: UUID
+    let currentFolderID: UUID?
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var newName = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        move(to: nil)
+                    } label: {
+                        HStack {
+                            Label("No folder", systemImage: "tray")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if currentFolderID == nil {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("A document outside a folder stays on the main History list.")
+                }
+
+                Section("Your folders") {
+                    if appState.folders.isEmpty {
+                        Text("You have no folders yet. Create one below.")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(appState.folders) { folder in
+                        Button {
+                            move(to: folder.id)
+                        } label: {
+                            HStack {
+                                Label(folder.name, systemImage: "folder.fill")
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Text(appState.recentDocuments.filter { $0.folderID == folder.id }.count == 1
+                                     ? "1 document"
+                                     : "\(appState.recentDocuments.filter { $0.folderID == folder.id }.count) documents")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                if currentFolderID == folder.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.blue)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("New folder") {
+                    TextField("Folder name", text: $newName)
+                    Button("Create and move here") {
+                        let folder = appState.createFolder(name: newName)
+                        guard let folder else { return }
+                        AppAnalytics.tap("history_folder_create")
+                        move(to: folder.id)
+                    }
+                    .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("Move to Folder")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func move(to folderID: UUID?) {
+        appState.moveDocument(id: documentID, to: folderID)
+        AppAnalytics.tap(folderID == nil ? "history_folder_remove" : "history_folder_move")
+        dismiss()
+    }
+}
+
 // MARK: - History Row
 
 struct HistoryRow: View {
     let document: TranslatedDocument
+    var folderName: String? = nil
     let onView: () -> Void
     let onShare: () -> Void
 
@@ -573,9 +922,16 @@ struct HistoryRow: View {
                         }
                     }
 
-                    Text(document.formattedDate)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    HStack(spacing: 6) {
+                        Text(document.formattedDate)
+                        if let folderName {
+                            Text("·")
+                            Text(folderName)
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 }
 
                 Button(action: onShare) {
@@ -627,6 +983,7 @@ struct HistoryDocumentViewer: View {
     @State private var readingDocument = false
     @State private var unlocking = false
     @State private var didRequestUnlock = false
+    @State private var showFolderMove = false
 
     init(document: TranslatedDocument, images: [UIImage]) {
         self.document = document
@@ -695,6 +1052,12 @@ struct HistoryDocumentViewer: View {
                             }
                         }
                         Button {
+                            AppAnalytics.tap("history_folder_move")
+                            showFolderMove = true
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        Button {
                             AppAnalytics.tap("history_viewer_share")
                             Task { await shareCurrentDocument() }
                         } label: {
@@ -711,6 +1074,11 @@ struct HistoryDocumentViewer: View {
                 ShareKeyCodeSheet(code: share.code, fileName: share.document.fileName) {
                     Task { await finishProtectedShare(share) }
                 }
+            }
+            .sheet(isPresented: $showFolderMove, onDismiss: {
+                liveDocument = appState.storedDocument(for: liveDocument)
+            }) {
+                HistoryFolderMoveSheet(documentID: liveDocument.id, currentFolderID: liveDocument.folderID)
             }
             .sheet(isPresented: $showPaywall) {
                 RemoveTagPaymentSheet(documentID: liveDocument.id) {

@@ -5,10 +5,10 @@ struct CropEditorView: View {
     let pageIndex: Int
     @Environment(\.dismiss) private var dismiss
 
-    @State private var topLeft     = CGPoint(x: 0.08, y: 0.08)
-    @State private var topRight    = CGPoint(x: 0.92, y: 0.08)
-    @State private var bottomRight = CGPoint(x: 0.92, y: 0.92)
-    @State private var bottomLeft  = CGPoint(x: 0.08, y: 0.92)
+    @State private var topLeft     = CGPoint(x: 0, y: 0)
+    @State private var topRight    = CGPoint(x: 1, y: 0)
+    @State private var bottomRight = CGPoint(x: 1, y: 1)
+    @State private var bottomLeft  = CGPoint(x: 0, y: 1)
 
     @State private var imageSize: CGSize = .zero
     private let handleSize: CGFloat = 26
@@ -67,6 +67,7 @@ struct CropEditorView: View {
                 }
             }
             .preferredColorScheme(.dark)
+            .task { await autoDetect() }
         }
     }
 
@@ -191,15 +192,20 @@ struct CropEditorView: View {
     }
 
     private func autoDetect() async {
-        let img = vm.session.pages[pageIndex].originalImage
-        if let corners = await ScannerService.shared.detectDocumentBounds(in: img) {
-            let w = img.size.width, h = img.size.height
-            withAnimation {
-                topLeft     = CGPoint(x: corners[0].x / w, y: corners[0].y / h)
-                topRight    = CGPoint(x: corners[1].x / w, y: corners[1].y / h)
-                bottomRight = CGPoint(x: corners[2].x / w, y: corners[2].y / h)
-                bottomLeft  = CGPoint(x: corners[3].x / w, y: corners[3].y / h)
-            }
+        guard vm.session.pages.indices.contains(pageIndex) else { return }
+        let img = image
+        guard let corners = await ScannerService.shared.detectDocumentBounds(in: img), corners.count == 4 else { return }
+        let width = CGFloat(img.cgImage?.width ?? Int(img.size.width))
+        let height = CGFloat(img.cgImage?.height ?? Int(img.size.height))
+        guard width > 1, height > 1 else { return }
+        func unit(_ corner: CGPoint) -> CGPoint {
+            CGPoint(x: min(1, max(0, corner.x / width)), y: min(1, max(0, corner.y / height)))
+        }
+        withAnimation {
+            topLeft = unit(corners[0])
+            topRight = unit(corners[1])
+            bottomRight = unit(corners[2])
+            bottomLeft = unit(corners[3])
         }
     }
 

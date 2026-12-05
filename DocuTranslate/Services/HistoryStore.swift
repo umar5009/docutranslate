@@ -5,8 +5,10 @@ final class HistoryStore: ObservableObject {
     static let shared = HistoryStore()
 
     @Published var documents: [TranslatedDocument] = []
+    @Published var folders: [DocumentFolder] = []
 
     private let metadataKey = "persistedDocumentHistory"
+    private let foldersKey = "persistedDocumentFolders"
     private let saveHistoryKey = "saveHistory"
     private var didLoad = false
 
@@ -35,7 +37,56 @@ final class HistoryStore: ObservableObject {
             return
         }
         documents = items
+        if let data = UserDefaults.standard.data(forKey: foldersKey),
+           let saved = try? JSONDecoder().decode([DocumentFolder].self, from: data) {
+            folders = saved
+        }
+        let folderIDs = Set(folders.map(\.id))
+        var changed = false
+        for index in documents.indices where documents[index].folderID != nil {
+            if let folderID = documents[index].folderID, !folderIDs.contains(folderID) {
+                documents[index].folderID = nil
+                changed = true
+            }
+        }
+        if changed { persistMetadata() }
         BrandingStore.seedCompletedDocumentsIfNeeded(items)
+    }
+
+    @discardableResult
+    func createFolder(name: String) -> DocumentFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let folder = DocumentFolder(name: String(trimmed.prefix(48)))
+        folders.insert(folder, at: 0)
+        persistFolders()
+        return folder
+    }
+
+    func renameFolder(id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].name = String(trimmed.prefix(48))
+        persistFolders()
+    }
+
+    /// Removes the folder. Documents that were inside it return to the main history list.
+    func deleteFolder(id: UUID) {
+        folders.removeAll { $0.id == id }
+        var changed = false
+        for index in documents.indices where documents[index].folderID == id {
+            documents[index].folderID = nil
+            changed = true
+        }
+        persistFolders()
+        if changed { persistMetadata() }
+    }
+
+    func moveDocument(id: UUID, to folderID: UUID?) {
+        guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
+        if let folderID, !folders.contains(where: { $0.id == folderID }) { return }
+        documents[index].folderID = folderID
+        persistMetadata()
     }
 
     func add(
@@ -63,6 +114,7 @@ final class HistoryStore: ObservableObject {
             stored.requiresFaceID = existing?.requiresFaceID
         }
         stored.confidentialFileName = document.confidentialFileName ?? existing?.confidentialFileName
+        stored.folderID = document.folderID ?? existing?.folderID
         stored.unsignedPageImageFileNames = document.unsignedPageImageFileNames ?? existing?.unsignedPageImageFileNames
         if stored.wasSigned == true, !signed, !replaceSignedPages, let existingName = existing?.fileName {
             stored.fileName = existingName
@@ -222,6 +274,12 @@ final class HistoryStore: ObservableObject {
     private func persistMetadata() {
         if let data = try? JSONEncoder().encode(documents) {
             UserDefaults.standard.set(data, forKey: metadataKey)
+        }
+    }
+
+    private func persistFolders() {
+        if let data = try? JSONEncoder().encode(folders) {
+            UserDefaults.standard.set(data, forKey: foldersKey)
         }
     }
 }

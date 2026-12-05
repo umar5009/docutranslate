@@ -14,12 +14,14 @@ struct DocumentPreviewRequest: Identifiable {
 class AppState: ObservableObject {
     @Published var currentTab: Tab = .home
     @Published var recentDocuments: [TranslatedDocument] = []
+    @Published var folders: [DocumentFolder] = []
     @Published var showOnboarding: Bool = false
     @Published var documentToPreview: DocumentPreviewRequest?
     @Published var pendingSave: PendingDocumentSave?
     @Published var saveGateError: String?
 
     private var historyCancellable: AnyCancellable?
+    private var folderCancellable: AnyCancellable?
 
     enum Tab: String, CaseIterable {
         case home = "Home"
@@ -46,11 +48,34 @@ class AppState: ObservableObject {
     init() {
         HistoryStore.shared.loadIfNeeded()
         recentDocuments = HistoryStore.shared.documents
+        folders = HistoryStore.shared.folders
         historyCancellable = HistoryStore.shared.$documents
             .receive(on: DispatchQueue.main)
             .sink { [weak self] items in
                 self?.recentDocuments = items
             }
+        folderCancellable = HistoryStore.shared.$folders
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] items in
+                self?.folders = items
+            }
+    }
+
+    @discardableResult
+    func createFolder(name: String) -> DocumentFolder? {
+        HistoryStore.shared.createFolder(name: name)
+    }
+
+    func renameFolder(id: UUID, to name: String) {
+        HistoryStore.shared.renameFolder(id: id, to: name)
+    }
+
+    func deleteFolder(id: UUID) {
+        HistoryStore.shared.deleteFolder(id: id)
+    }
+
+    func moveDocument(id: UUID, to folderID: UUID?) {
+        HistoryStore.shared.moveDocument(id: id, to: folderID)
     }
 
     func addDocument(

@@ -60,6 +60,23 @@ class ScanViewModel: ObservableObject {
         awaitingImportChoice = false
     }
 
+    func openCropEditor(at index: Int? = nil) {
+        let page = index ?? currentPageIndex
+        guard let page, session.pages.indices.contains(page) else { return }
+        currentPageIndex = page
+        editingPageIndex = page
+        showCropEditor = true
+    }
+
+    /// Shows the scan editor, then the crop screen once any closing camera or picker has finished dismissing.
+    func revealEditorThenCrop(at index: Int) async {
+        editorTab = .filters
+        revealEditor()
+        guard session.pages.indices.contains(index) else { return }
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        openCropEditor(at: index)
+    }
+
     func presentImportIntent() async {
         let count = session.pages.count
         guard count > acknowledgedPageCount else {
@@ -80,6 +97,7 @@ class ScanViewModel: ObservableObject {
 
     func addFromFile(url: URL) async {
         beginImport()
+        let start = session.pages.count
         if url.pathExtension.lowercased() == "pdf",
            let pdf = CGPDFDocument(url as CFURL) {
             for i in 1...max(1, pdf.numberOfPages) {
@@ -88,12 +106,12 @@ class ScanViewModel: ObservableObject {
         } else if let img = UIImage(contentsOfFile: url.path) {
             await addPage(image: img)
         }
-        editorTab = .filters
-        revealEditor()
+        await revealEditorThenCrop(at: start)
     }
 
     func loadPhotos(from items: [PhotosPickerItem]) async {
         beginImport()
+        let start = session.pages.count
         for item in items {
             if let data = try? await item.loadTransferable(type: Data.self),
                let img = UIImage(data: data) {
@@ -101,8 +119,7 @@ class ScanViewModel: ObservableObject {
             }
         }
         photoPickerItems = []
-        editorTab = .filters
-        revealEditor()
+        await revealEditorThenCrop(at: start)
     }
 
     // MARK: - Page ops
