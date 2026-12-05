@@ -318,6 +318,7 @@ struct ScanTranslateView: View {
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
     @State private var summaryBriefing: DocumentBriefing?
+    @State private var showAICredits = false
     @State private var summaryText = ""
 
     var body: some View {
@@ -479,6 +480,9 @@ struct ScanTranslateView: View {
             }
             .background(AppleTranslationHook())
             .documentCaution(pending: $caution, isReading: readingDocument)
+            .sheet(isPresented: $showAICredits) {
+                AICreditPaymentSheet(source: "summary")
+            }
             .sheet(item: $summaryBriefing) { briefing in
                 DocumentSummarySheet(
                     briefing: briefing,
@@ -511,6 +515,12 @@ struct ScanTranslateView: View {
     }
 
     private func openTranslationAssistant(_ result: TranslatedDocument) async {
+        guard AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            showAICredits = true
+            return
+        }
         readingDocument = true
         let text = result.briefingText.isEmpty ? await vm.extractAllText() : result.briefingText
         let briefing = await DocumentBriefingService.shared.prepare(

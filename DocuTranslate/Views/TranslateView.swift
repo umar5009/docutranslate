@@ -15,6 +15,7 @@ struct TranslateView: View {
     @State private var summaryText = ""
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
+    @State private var showAICredits = false
 
     var body: some View {
         NavigationStack {
@@ -87,10 +88,13 @@ struct TranslateView: View {
                 }
             }
             .onChange(of: vm.translationResult?.id) { _, _ in
-                if let doc = vm.translationResult {
-                    let pages = ExportService.shared.imagesForSigning(doc, existing: vm.exportImages)
-                    appState.addDocument(doc, images: pages)
-                    showSignStampPrompt = true
+                guard let doc = vm.translationResult else { return }
+                let pages = ExportService.shared.imagesForSigning(doc, existing: vm.exportImages)
+                appState.addDocument(doc, images: pages)
+                Task {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard vm.translationResult?.id == doc.id else { return }
+                    showImportIntent = true
                 }
             }
             .overlay {
@@ -106,21 +110,15 @@ struct TranslateView: View {
                 Text(vm.errorMessage)
             }
             .background(AppleTranslationHook())
-            .onChange(of: vm.pendingImportPrompt) { _, pending in
-                guard pending else { return }
-                vm.pendingImportPrompt = false
-                Task {
-                    try? await Task.sleep(nanoseconds: 450_000_000)
-                    guard vm.selectedFileURL != nil else { return }
-                    showImportIntent = true
-                }
-            }
             .sheet(isPresented: $showImportIntent, onDismiss: applyImportIntent) {
                 ImportIntentSheet(
                     pageCount: max(vm.exportImages.count, 1),
                     fileName: vm.selectedFileName ?? "Document",
                     onSelect: { importIntent = $0 }
                 )
+            }
+            .sheet(isPresented: $showAICredits) {
+                AICreditPaymentSheet(source: "summary")
             }
             .sheet(item: $summaryBriefing) { briefing in
                 DocumentSummarySheet(
@@ -171,6 +169,9 @@ struct TranslateView: View {
     }
 
     private func openImportedEditor() async {
+        if vm.exportImages.isEmpty, let doc = vm.translatedDocument ?? vm.translationResult {
+            vm.exportImages = ExportService.shared.renderTextPages(doc)
+        }
         if vm.exportImages.isEmpty {
             readingDocument = true
             vm.exportImages = await pagesForImportedFile()
@@ -201,8 +202,14 @@ struct TranslateView: View {
     }
 
     private func summarizeImport() async {
+        guard AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            showAICredits = true
+            return
+        }
         readingDocument = true
-        var text = vm.inputText
+        var text = vm.translationResult?.translatedText ?? vm.inputText
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let url = vm.selectedFileURL {
             if let extracted = try? await DocumentProcessor.shared.extractText(from: url) {
                 text = extracted.text

@@ -31,11 +31,11 @@ class ScanViewModel: ObservableObject {
 
     // MARK: - Add pages
 
-    func addPage(image: UIImage) async {
+    func addPage(image: UIImage, alreadyFramed: Bool = false) async {
         var page = ScannedPage(originalImage: image)
         var base = image
 
-        if session.perspectiveCorrected, let corners = await scanner.detectDocumentBounds(in: image) {
+        if !alreadyFramed, session.perspectiveCorrected, let corners = await scanner.detectDocumentBounds(in: image) {
             base = scanner.applyPerspectiveCorrection(to: image, corners: corners)
         }
 
@@ -83,12 +83,13 @@ class ScanViewModel: ObservableObject {
         if url.pathExtension.lowercased() == "pdf",
            let pdf = CGPDFDocument(url as CFURL) {
             for i in 1...max(1, pdf.numberOfPages) {
-                if let p = pdf.page(at: i) { await addPage(image: renderPDF(p)) }
+                if let p = pdf.page(at: i) { await addPage(image: renderPDF(p), alreadyFramed: true) }
             }
         } else if let img = UIImage(contentsOfFile: url.path) {
             await addPage(image: img)
         }
-        await presentImportIntent()
+        editorTab = .filters
+        revealEditor()
     }
 
     func loadPhotos(from items: [PhotosPickerItem]) async {
@@ -100,7 +101,8 @@ class ScanViewModel: ObservableObject {
             }
         }
         photoPickerItems = []
-        await presentImportIntent()
+        editorTab = .filters
+        revealEditor()
     }
 
     // MARK: - Page ops

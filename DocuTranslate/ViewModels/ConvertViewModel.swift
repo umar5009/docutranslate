@@ -59,7 +59,6 @@ class ConvertViewModel: ObservableObject {
             }
         }
         suggestOutputFormat()
-        await offerImportIntent()
     }
 
     func loadPhotos() async {
@@ -86,14 +85,6 @@ class ConvertViewModel: ObservableObject {
             }
         }
         suggestOutputFormat()
-        await offerImportIntent()
-    }
-
-    private func offerImportIntent() async {
-        guard hasSource else { return }
-        try? await Task.sleep(nanoseconds: 450_000_000)
-        guard hasSource else { return }
-        showImportIntent = true
     }
 
     func convert() async {

@@ -25,6 +25,10 @@ enum FirebaseDocumentAI {
     static func complete(user prompt: String) async -> String? {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        guard await AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["balance": 0])
+            return nil
+        }
         AppAnalytics.configure()
         guard AppAnalytics.isConfigured else { return nil }
 

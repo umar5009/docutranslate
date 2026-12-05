@@ -122,6 +122,7 @@ struct DocumentSummarySheet: View {
                 }
                 guard !didRequestIntro else { return }
                 didRequestIntro = true
+                guard credits.balance > 0 else { return }
                 Task { await loadFirebaseIntro() }
             }
             .sheet(isPresented: $showCredits) {
@@ -502,6 +503,11 @@ struct DocumentSummarySheet: View {
             await perform(work)
             return
         }
+        guard credits.balance > 0 else {
+            showCredits = true
+            reply("You have no AI answers left. Buy more to ask about this document. Sign, stamp, convert, and reminders stay available.")
+            return
+        }
         asking = true
         let reply = await DocumentBriefingService.shared.answer(
             question: question,
@@ -514,6 +520,7 @@ struct DocumentSummarySheet: View {
     }
 
     private func loadFirebaseIntro() async {
+        guard credits.balance > 0 else { return }
         asking = true
         let reply = await DocumentBriefingService.shared.firebaseAnswer(
             question: "Explain this document in plain language, including the important details. Do not mention other screens or tabs.",

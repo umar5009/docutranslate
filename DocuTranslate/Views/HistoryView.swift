@@ -5,8 +5,9 @@ struct HistoryView: View {
     @EnvironmentObject var appState: AppState
     @State private var searchText = ""
     @State private var library: HistoryLibrary = .normal
-    @State private var selectedFilter: HistoryFilter = .all
-    @State private var dateFilter: HistoryDateFilter = .all
+    @State private var selectedDates: Set<HistoryDateFilter> = []
+    @State private var selectedKinds: Set<HistoryFilter> = []
+    @State private var showFilters = false
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var isPreparingShare = false
@@ -27,6 +28,8 @@ struct HistoryView: View {
         case scanned = "Scanned"
         case signed = "Signed"
         case favorites = "Favorites"
+
+        static var choices: [HistoryFilter] { allCases.filter { $0 != .all } }
     }
 
     enum HistoryDateFilter: String, CaseIterable {
@@ -62,6 +65,8 @@ struct HistoryView: View {
                 return calendar.isDate(date, equalTo: previous, toGranularity: .month)
             }
         }
+
+        static var choices: [HistoryDateFilter] { allCases.filter { $0 != .all } }
     }
 
     private var libraryDocuments: [TranslatedDocument] {
@@ -70,16 +75,34 @@ struct HistoryView: View {
         }
     }
 
-    private var filteredDocuments: [TranslatedDocument] {
-        var docs = libraryDocuments.filter { dateFilter.includes($0.createdAt) }
+    private var typeChoices: Set<HistoryFilter> { [.pdf, .word, .scanned] }
 
-        switch selectedFilter {
-        case .pdf:       docs = docs.filter { $0.documentType == .pdf }
-        case .word:      docs = docs.filter { $0.documentType == .word }
-        case .scanned:   docs = docs.filter { $0.documentType == .scanned }
-        case .signed:    docs = docs.filter { $0.wasSigned == true }
-        case .favorites: docs = docs.filter { $0.isFavorite }
-        case .all:       break
+    private var activeFilterCount: Int { selectedDates.count + selectedKinds.count }
+
+    private var filterSummary: String {
+        let names = HistoryDateFilter.choices.filter { selectedDates.contains($0) }.map(\.rawValue)
+            + HistoryFilter.choices.filter { selectedKinds.contains($0) }.map(\.rawValue)
+        return names.joined(separator: ", ")
+    }
+
+    private var filteredDocuments: [TranslatedDocument] {
+        var docs = libraryDocuments
+        if !selectedDates.isEmpty {
+            docs = docs.filter { document in
+                selectedDates.contains(where: { $0.includes(document.createdAt) })
+            }
+        }
+        let types = selectedKinds.intersection(typeChoices)
+        if !types.isEmpty {
+            docs = docs.filter { document in
+                types.contains(where: { matches($0, document) })
+            }
+        }
+        if selectedKinds.contains(.signed) {
+            docs = docs.filter { $0.wasSigned == true }
+        }
+        if selectedKinds.contains(.favorites) {
+            docs = docs.filter { $0.isFavorite }
         }
 
         if !searchText.isEmpty {
@@ -92,6 +115,17 @@ struct HistoryView: View {
         return docs
     }
 
+    private func matches(_ filter: HistoryFilter, _ document: TranslatedDocument) -> Bool {
+        switch filter {
+        case .all: return true
+        case .pdf: return document.documentType == .pdf
+        case .word: return document.documentType == .word
+        case .scanned: return document.documentType == .scanned
+        case .signed: return document.wasSigned == true
+        case .favorites: return document.isFavorite
+        }
+    }
+
     private var groupedDocuments: [HistoryDayGroup] {
         HistoryDayGroup.groups(from: filteredDocuments)
     }
@@ -102,10 +136,13 @@ struct HistoryView: View {
                 libraryPicker
                 if libraryDocuments.isEmpty {
                     emptyState
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     documentList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .navigationTitle("History")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -119,6 +156,9 @@ struct HistoryView: View {
                 }
             }
             .searchable(text: $searchText, prompt: "Search documents...")
+            .sheet(isPresented: $showFilters) {
+                filterSheet
+            }
             .sheet(isPresented: $showShareSheet) {
                 ActivityShareSheet(items: shareItems)
             }
@@ -167,14 +207,33 @@ struct HistoryView: View {
                 setReading: { readingDocument = $0 },
                 setCaution: { caution = $0 }
             ) {
-                pendingShare = PendingProtectedShare(
-                    document: snapshot,
-                    images: pages,
-                    code: ShareKeyCode.make()
-                )
+                if snapshot.requiresFaceID == true {
+                    pendingShare = PendingProtectedShare(
+                        document: snapshot,
+                        images: pages,
+                        code: ShareKeyCode.make()
+                    )
+                } else {
+                    Task { await shareUnlocked(snapshot, images: pages) }
+                }
             }
         } catch {
             isPreparingShare = false
+            shareError = error.localizedDescription
+        }
+    }
+
+    private func shareUnlocked(_ document: TranslatedDocument, images: [UIImage]) async {
+        isPreparingShare = true
+        defer { isPreparingShare = false }
+        do {
+            let url = try await ExportService.shared.makeShareFile(
+                document: document,
+                images: images
+            )
+            shareItems = [url]
+            showShareSheet = true
+        } catch {
             shareError = error.localizedDescription
         }
     }
@@ -203,73 +262,156 @@ struct HistoryView: View {
                 .foregroundColor(.secondary)
             Text(library == .secured ? "No secured documents" : "No documents yet")
                 .font(.title3.bold())
+                .multilineTextAlignment(.center)
             Text(library == .secured
                  ? "Documents you lock with Face ID appear here."
                  : "Generated, translated, and signed documents will appear here.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
         }
+        .padding(.horizontal, 32)
     }
 
     private var libraryPicker: some View {
-        Picker("Documents", selection: $library) {
-            ForEach(HistoryLibrary.allCases, id: \.self) { item in
-                Text(item.rawValue).tag(item)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Picker("Documents", selection: $library) {
+                    ForEach(HistoryLibrary.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: library) { _, value in
+                    AppAnalytics.tap("history_library", ["library": value.rawValue])
+                }
+
+                Button {
+                    AppAnalytics.tap("history_filters_open")
+                    showFilters = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                        Text(activeFilterCount > 0 ? "Filters \(activeFilterCount)" : "Filters")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(activeFilterCount > 0 ? .white : .primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(activeFilterCount > 0 ? Color.blue : Color(.systemGray5))
+                    .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !filterSummary.isEmpty {
+                Text(filterSummary)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
             }
         }
-        .pickerStyle(.segmented)
         .padding(.horizontal)
         .padding(.top, 10)
-        .onChange(of: library) { _, value in
-            AppAnalytics.tap("history_library", ["library": value.rawValue])
+    }
+
+    private var filterSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(HistoryDateFilter.choices, id: \.self) { filter in
+                        filterRow(filter.rawValue, isOn: selectedDates.contains(filter)) {
+                            toggleDate(filter)
+                        }
+                    }
+                } header: {
+                    Text("When")
+                } footer: {
+                    Text("Choose any of these. A document is included when it falls on one of the selected days.")
+                }
+
+                Section {
+                    ForEach(HistoryFilter.choices, id: \.self) { filter in
+                        filterRow(filter.rawValue, isOn: selectedKinds.contains(filter)) {
+                            toggleKind(filter)
+                        }
+                    }
+                } header: {
+                    Text("Document")
+                } footer: {
+                    Text("PDF, Word, and Scanned match any type you turn on. Signed and Favorites must also match.")
+                }
+            }
+            .navigationTitle("Filters")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Clear") {
+                        AppAnalytics.tap("history_filters_clear")
+                        selectedDates = []
+                        selectedKinds = []
+                    }
+                    .disabled(activeFilterCount == 0)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showFilters = false }
+                }
+            }
         }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func filterRow(_ title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .foregroundColor(.primary)
+                Spacer()
+                if isOn {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+        }
+    }
+
+    private func toggleDate(_ filter: HistoryDateFilter) {
+        if selectedDates.contains(filter) {
+            selectedDates.remove(filter)
+        } else {
+            selectedDates.insert(filter)
+        }
+        AppAnalytics.tap("history_date_filter", [
+            "filter": filter.rawValue,
+            "on": selectedDates.contains(filter) ? "true" : "false"
+        ])
+    }
+
+    private func toggleKind(_ filter: HistoryFilter) {
+        if selectedKinds.contains(filter) {
+            selectedKinds.remove(filter)
+        } else {
+            selectedKinds.insert(filter)
+        }
+        AppAnalytics.tap("history_filter", [
+            "filter": filter.rawValue,
+            "on": selectedKinds.contains(filter) ? "true" : "false"
+        ])
     }
 
     private var documentList: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(HistoryDateFilter.allCases, id: \.self) { filter in
-                        FilterButton(
-                            title: filter.rawValue,
-                            isSelected: dateFilter == filter
-                        ) {
-                            AppAnalytics.tap("history_date_filter", ["filter": filter.rawValue])
-                            dateFilter = filter
-                        }
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.top, 10)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(HistoryFilter.allCases, id: \.self) { filter in
-                        FilterButton(
-                            title: filter.rawValue,
-                            isSelected: selectedFilter == filter
-                        ) {
-                            AppAnalytics.tap("history_filter", ["filter": filter.rawValue])
-                            selectedFilter = filter
-                        }
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 10)
-            }
-
-            Divider()
-
             if filteredDocuments.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
                     Image(systemName: "magnifyingglass")
                         .font(.largeTitle)
                         .foregroundColor(.secondary)
-                    Text("No results")
+                    Text(searchText.isEmpty && activeFilterCount > 0 ? "No documents match these filters" : "No results")
                         .font(.headline)
                         .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
                     Spacer()
                 }
             } else {
@@ -831,14 +973,33 @@ struct HistoryDocumentViewer: View {
                 setReading: { readingDocument = $0 },
                 setCaution: { caution = $0 }
             ) {
-                pendingShare = PendingProtectedShare(
-                    document: snapshot,
-                    images: pages,
-                    code: ShareKeyCode.make()
-                )
+                if snapshot.requiresFaceID == true {
+                    pendingShare = PendingProtectedShare(
+                        document: snapshot,
+                        images: pages,
+                        code: ShareKeyCode.make()
+                    )
+                } else {
+                    Task { await shareUnlocked(snapshot, images: pages) }
+                }
             }
         } catch {
             isPreparingShare = false
+            shareError = error.localizedDescription
+        }
+    }
+
+    private func shareUnlocked(_ document: TranslatedDocument, images: [UIImage]) async {
+        isPreparingShare = true
+        defer { isPreparingShare = false }
+        do {
+            let url = try await ExportService.shared.makeShareFile(
+                document: document,
+                images: images
+            )
+            shareItems = [url]
+            showShareSheet = true
+        } catch {
             shareError = error.localizedDescription
         }
     }
@@ -1233,26 +1394,5 @@ final class DocumentPagingView: UIScrollView, UIScrollViewDelegate {
 
     private func reportPage() {
         onPageChange(currentIndex)
-    }
-}
-
-// MARK: - Filter Button
-
-struct FilterButton: View {
-    let title: String
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                .foregroundColor(isSelected ? .white : .primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(isSelected ? Color.blue : Color(.systemGray5))
-                .cornerRadius(20)
-        }
-        .buttonStyle(.plain)
     }
 }

@@ -12,6 +12,9 @@ struct ScanView: View {
     @State private var summaryPages: [UIImage] = []
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
+    @State private var showAICredits = false
+    @State private var waitingForImportedPage = false
+    @State private var fileImportStarted = false
 
     var body: some View {
         NavigationStack {
@@ -57,12 +60,57 @@ struct ScanView: View {
                 Button("Choose File", action: AppAnalytics.action("scan_file") { vm.showFilePicker = true })
                 Button("Cancel", role: .cancel, action: AppAnalytics.action("scan_add_cancel") {})
             }
-            .sheet(isPresented: $vm.showScanner) {
-                DocumentScannerWrapper(vm: vm)
+            .fullScreenCover(isPresented: $vm.showScanner) {
+                ScanCaptureView(
+                    onFinish: { images in
+                        vm.showScanner = false
+                        Task {
+                            guard !images.isEmpty else { return }
+                            vm.beginImport()
+                            for image in images {
+                                await vm.addPage(image: image, alreadyFramed: true)
+                            }
+                            vm.editorTab = .filters
+                            vm.revealEditor()
+                        }
+                    },
+                    onImportNext: { images, kind in
+                        vm.showScanner = false
+                        Task {
+                            vm.beginImport()
+                            for image in images {
+                                await vm.addPage(image: image, alreadyFramed: true)
+                            }
+                            waitingForImportedPage = true
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            switch kind {
+                            case .photos: vm.showPhotoPicker = true
+                            case .file: vm.showFilePicker = true
+                            }
+                        }
+                    },
+                    onCancel: { vm.showScanner = false }
+                )
             }
             .photosPicker(isPresented: $vm.showPhotoPicker, selection: $vm.photoPickerItems, maxSelectionCount: 10)
-            .sheet(isPresented: $vm.showFilePicker) {
+            .onChange(of: vm.showPhotoPicker) { _, shown in
+                guard !shown, waitingForImportedPage else { return }
+                waitingForImportedPage = false
+                guard vm.photoPickerItems.isEmpty, !vm.session.pages.isEmpty else { return }
+                vm.revealEditor()
+            }
+            .sheet(isPresented: $vm.showFilePicker, onDismiss: {
+                guard waitingForImportedPage else { return }
+                waitingForImportedPage = false
+                guard !fileImportStarted else {
+                    fileImportStarted = false
+                    return
+                }
+                guard !vm.session.pages.isEmpty else { return }
+                vm.revealEditor()
+            }) {
                 DocumentPickerView(vm: nil, onURL: { url in
+                    fileImportStarted = true
                     Task { await vm.addFromFile(url: url) }
                 })
             }
@@ -112,6 +160,9 @@ struct ScanView: View {
                     fileName: "Scanned document",
                     onSelect: { importIntent = $0 }
                 )
+            }
+            .sheet(isPresented: $showAICredits) {
+                AICreditPaymentSheet(source: "summary")
             }
             .sheet(item: $summaryBriefing, onDismiss: { vm.revealEditor() }) { briefing in
                 DocumentSummarySheet(
@@ -167,6 +218,12 @@ struct ScanView: View {
     }
 
     private func summarizeScan() async {
+        guard AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            showAICredits = true
+            return
+        }
         readingDocument = true
         let text = await vm.extractAllText()
         let briefing = await DocumentBriefingService.shared.prepare(
@@ -360,6 +417,23 @@ struct ScanView: View {
                             .background(Color.black.opacity(0.45), in: Capsule())
                             .padding(.bottom, 8)
                             .allowsHitTesting(false)
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button {
+                            AppAnalytics.tap("scan_add_page", ["source": "preview"])
+                            vm.showActionSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.blue)
+                                .clipShape(Circle())
+                        }
+                        .accessibilityLabel("Add page")
+                        .padding(.trailing, 12)
                     }
                 }
                 .frame(maxHeight: .infinity)

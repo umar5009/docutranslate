@@ -15,6 +15,7 @@ struct ConvertView: View {
     @State private var summaryText = ""
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
+    @State private var showAICredits = false
 
     var body: some View {
         NavigationStack {
@@ -127,6 +128,9 @@ struct ConvertView: View {
                     onSelect: { importIntent = $0 }
                 )
             }
+            .sheet(isPresented: $showAICredits) {
+                AICreditPaymentSheet(source: "summary")
+            }
             .sheet(item: $summaryBriefing) { briefing in
                 DocumentSummarySheet(
                     briefing: briefing,
@@ -186,6 +190,12 @@ struct ConvertView: View {
     }
 
     private func summarizeImport() async {
+        guard AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            showAICredits = true
+            return
+        }
         readingDocument = true
         let briefing = await DocumentBriefingService.shared.prepare(
             fileName: vm.selectedFileName ?? "Document",
@@ -337,11 +347,12 @@ struct ConvertView: View {
         Button {
             AppAnalytics.tap("convert_start", ["format": vm.outputFormat.rawValue])
             Task {
+                let previousID = vm.processedDocument?.id
                 await vm.convert()
-                if let doc = vm.processedDocument {
-                    appState.addDocument(doc, images: vm.pages)
-                    showSignStampPrompt = true
-                }
+                guard let doc = vm.processedDocument, doc.id != previousID else { return }
+                appState.addDocument(doc, images: vm.pages)
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                vm.showImportIntent = true
             }
         } label: {
             Label("Convert to \(vm.outputFormat.rawValue)", systemImage: "arrow.triangle.2.circlepath")

@@ -26,7 +26,6 @@ class TranslateViewModel: ObservableObject {
     @Published var errorMessage = ""
     @Published var exportImages: [UIImage] = []
     @Published var statusDetail: String = ""
-    @Published var pendingImportPrompt = false
 
     private let svc = TranslationService.shared
     private let proc = DocumentProcessor.shared
@@ -36,7 +35,6 @@ class TranslateViewModel: ObservableObject {
         selectedFileName = url.lastPathComponent
         translationResult = nil
         exportImages = DocumentProcessor.shared.renderPages(from: url)
-        pendingImportPrompt = true
     }
 
     func translate() async {

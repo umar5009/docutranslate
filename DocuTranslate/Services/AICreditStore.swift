@@ -38,6 +38,8 @@ final class AICreditStore: ObservableObject {
         balance == 1 ? "1 AI answer left" : "\(balance) AI answers left"
     }
 
+    var hasCredit: Bool { balance > 0 }
+
     /// Uses one credit. Returns false when the balance is empty and asks the screen to offer a purchase.
     func spend() -> Bool {
         guard balance > 0 else {

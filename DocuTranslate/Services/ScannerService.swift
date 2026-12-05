@@ -13,25 +13,157 @@ class ScannerService {
     // MARK: - Auto detect document corners
 
     func detectDocumentBounds(in image: UIImage) async -> [CGPoint]? {
-        guard let cg = image.cgImage else { return nil }
-        return await withCheckedContinuation { cont in
-            let req = VNDetectRectanglesRequest { r, _ in
-                guard let obs = (r.results as? [VNRectangleObservation])?.first else {
-                    cont.resume(returning: nil); return
-                }
-                let w = CGFloat(cg.width), h = CGFloat(cg.height)
-                cont.resume(returning: [
-                    CGPoint(x: obs.topLeft.x * w,     y: (1 - obs.topLeft.y) * h),
-                    CGPoint(x: obs.topRight.x * w,    y: (1 - obs.topRight.y) * h),
-                    CGPoint(x: obs.bottomRight.x * w, y: (1 - obs.bottomRight.y) * h),
-                    CGPoint(x: obs.bottomLeft.x * w,  y: (1 - obs.bottomLeft.y) * h),
-                ])
+        let upright = normalizedUp(image)
+        let working = downscaled(upright, maxSide: 1600)
+        guard let cg = working.cgImage, let full = upright.cgImage else { return nil }
+        let size = CGSize(width: cg.width, height: cg.height)
+        var candidates: [(corners: [CGPoint], score: CGFloat)] = []
+
+        let observations = await rectangles(in: cg)
+        for observation in observations {
+            let corners = [
+                point(observation.topLeft, size: size),
+                point(observation.topRight, size: size),
+                point(observation.bottomRight, size: size),
+                point(observation.bottomLeft, size: size)
+            ]
+            let score = documentScore(corners: corners, size: size, confidence: CGFloat(observation.confidence))
+            if score > 0 { candidates.append((corners, score)) }
+        }
+
+        for corners in rectangleFeatures(in: working) {
+            let score = documentScore(corners: corners, size: size, confidence: 0.75)
+            if score > 0 { candidates.append((corners, score)) }
+        }
+
+        guard let best = candidates.max(by: { $0.score < $1.score })?.corners else { return nil }
+        let scaleX = CGFloat(full.width) / size.width
+        let scaleY = CGFloat(full.height) / size.height
+        return best.map { CGPoint(x: $0.x * scaleX, y: $0.y * scaleY) }
+    }
+
+    private func downscaled(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > maxSide, longest > 0 else { return image }
+        let ratio = maxSide / longest
+        let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    private func rectangles(in cg: CGImage) async -> [VNRectangleObservation] {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            let finish: ([VNRectangleObservation]) -> Void = { value in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume { continuation.resume(returning: value) }
             }
-            req.minimumAspectRatio = 0.3
-            req.maximumAspectRatio = 1.0
-            req.minimumConfidence = 0.6
-            req.maximumObservations = 1
-            try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+            let request = VNDetectRectanglesRequest { request, _ in
+                finish((request.results as? [VNRectangleObservation]) ?? [])
+            }
+            request.minimumAspectRatio = 0.2
+            request.maximumAspectRatio = 1
+            request.minimumSize = 0.06
+            request.minimumConfidence = 0.35
+            request.maximumObservations = 12
+            request.quadratureTolerance = 35
+            do {
+                try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
+            } catch {
+                finish([])
+            }
+        }
+    }
+
+    private func rectangleFeatures(in image: UIImage) -> [[CGPoint]] {
+        guard let ci = CIImage(image: image) else { return [] }
+        guard let detector = CIDetector(
+            ofType: CIDetectorTypeRectangle,
+            context: ciContext,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        ) else { return [] }
+        let height = ci.extent.height
+        let features = detector.features(in: ci) as? [CIRectangleFeature] ?? []
+        return features.map { feature in
+            func flip(_ point: CGPoint) -> CGPoint {
+                CGPoint(x: point.x, y: height - point.y)
+            }
+            return [
+                flip(feature.topLeft),
+                flip(feature.topRight),
+                flip(feature.bottomRight),
+                flip(feature.bottomLeft)
+            ]
+        }
+    }
+
+    private func point(_ normalized: CGPoint, size: CGSize) -> CGPoint {
+        CGPoint(x: normalized.x * size.width, y: (1 - normalized.y) * size.height)
+    }
+
+    /// Higher is better. ID cards are about 1.6:1 and pages are about 1.4:1. A rectangle that fills the whole photo is ignored.
+    private func documentScore(corners: [CGPoint], size: CGSize, confidence: CGFloat) -> CGFloat {
+        guard corners.count == 4 else { return -1 }
+        let imageArea = size.width * size.height
+        guard imageArea > 0 else { return -1 }
+        let coverage = abs(polygonArea(corners)) / imageArea
+        guard coverage >= 0.04, coverage <= 0.9 else { return -1 }
+        let width = hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y)
+        let height = hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y)
+        let longSide = max(width, height)
+        let shortSide = max(min(width, height), 1)
+        let aspect = longSide / shortSide
+        let cardFit = abs(aspect - 1.586)
+        let pageFit = min(abs(aspect - 1.414), abs(aspect - 1.294))
+        let fit = min(cardFit, pageFit)
+        guard fit < 0.5 else { return -1 }
+        let preferredCoverage: CGFloat = cardFit < pageFit ? 0.2 : 0.42
+        var score = confidence * 3 + (1.2 - abs(coverage - preferredCoverage)) - fit * 2
+        if cardFit <= 0.2, coverage <= 0.45 {
+            score += 1.6
+        }
+        return score
+    }
+
+    private func polygonArea(_ corners: [CGPoint]) -> CGFloat {
+        var sum: CGFloat = 0
+        for index in corners.indices {
+            let next = corners[(index + 1) % corners.count]
+            sum += corners[index].x * next.y - next.x * corners[index].y
+        }
+        return sum / 2
+    }
+
+    /// Crops to the page when one is visible. A page that fills the frame is kept as the photo. A blurry shot with no page is rejected.
+    func qualifiedDocumentImage(from image: UIImage) async -> UIImage? {
+        let upright = normalizedUp(image)
+        guard let cg = upright.cgImage else { return nil }
+        if let corners = await detectDocumentBounds(in: upright) {
+            let corrected = applyPerspectiveCorrection(to: upright, corners: corners)
+            if corrected.size.width > 40, corrected.size.height > 40 {
+                return corrected
+            }
+        }
+        guard estimateBlurScore(upright) >= 12 else { return nil }
+        let width = CGFloat(cg.width)
+        let height = CGFloat(cg.height)
+        guard width > 80, height > 80 else { return nil }
+        return upright
+    }
+
+    private func normalizedUp(_ image: UIImage) -> UIImage {
+        guard image.imageOrientation != .up else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
         }
     }
 

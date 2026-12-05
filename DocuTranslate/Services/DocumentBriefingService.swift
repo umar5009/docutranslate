@@ -167,6 +167,10 @@ class DocumentBriefingService {
         images: [UIImage],
         confidential: Bool
     ) async -> DocumentBriefing {
+        guard await AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            return brief(text: "", fileName: fileName, confidential: confidential)
+        }
         let (source, pageNote) = await readableText(text: text, images: images)
         let local = brief(text: source, fileName: fileName, confidential: confidential, pageNote: pageNote)
         guard source.count >= 80 else { return local }
@@ -911,7 +915,8 @@ class DocumentBriefingService {
         briefing: DocumentBriefing,
         history: [String] = []
     ) async -> String {
-        if let remote = await answerWithFirebase(
+        let canAskCloud = await AICreditStore.shared.hasCredit
+        if canAskCloud, let remote = await answerWithFirebase(
             question: question,
             documentText: documentText,
             briefing: briefing,
@@ -950,6 +955,7 @@ class DocumentBriefingService {
         briefing: DocumentBriefing,
         history: [String]
     ) async -> String? {
+        guard await AICreditStore.shared.hasCredit else { return nil }
         let prior = history.suffix(6).joined(separator: "\n")
         let clipped = String(documentText.prefix(12000))
         let prompt = """
@@ -970,7 +976,8 @@ class DocumentBriefingService {
         return redact(reply)
     }
 
-    private func refineWithFirebase(text: String, fileName: String, base: DocumentBriefing) async -> DocumentBriefing? {
+    private func refineWithFirebase(text: String, fileName: String, base: DocumentBriefing    ) async -> DocumentBriefing? {
+        guard await AICreditStore.shared.hasCredit else { return nil }
         let clipped = String(text.prefix(12000))
         let prompt = """
         Explain this imported document for the person who just scanned or converted it.

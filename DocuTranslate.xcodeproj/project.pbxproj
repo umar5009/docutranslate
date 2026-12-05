@@ -18,6 +18,7 @@
 		6E7F8091A2B3C4D5E6F70819 /* AppleTranslationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E7F8091A2B3C4D5E6F70818 /* AppleTranslationBridge.swift */; };
 		719034DE66924153B72F13AC /* LanguagePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F500F27C823A44128DD30A47 /* LanguagePickerSheet.swift */; };
 		71C5240FE0DE4BFCB720266C /* ScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61238AE0F80845388BE96FB6 /* ScanView.swift */; };
+		A1SCANCAP7URE000000000001 /* ScanCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1SCANCAP7URE000000000002 /* ScanCaptureView.swift */; };
 		7A8B9C0D1E2F304152637486 /* DocumentBranding.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A8B9C0D1E2F304152637485 /* DocumentBranding.swift */; };
 		7DF2BE837E6D433C9AE367C6 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C421C1E74C2D428C927FB147 /* HomeView.swift */; };
 		81A7BAE4408A4495B240117C /* TranslateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89BE9334A15425D82FA0646 /* TranslateView.swift */; };
@@ -76,6 +77,7 @@
 		586F267A03134FE8B941A25E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		5C59FD2234D847F6AE6C736C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		61238AE0F80845388BE96FB6 /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanView.swift; sourceTree = "<group>"; };
+		A1SCANCAP7URE000000000002 /* ScanCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanCaptureView.swift; sourceTree = "<group>"; };
 		699766F0813140DF9067A4A8 /* DocuTranslateApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocuTranslateApp.swift; sourceTree = "<group>"; };
 		6B91EFD086D54B0E8C5E68AE /* DocumentModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentModels.swift; sourceTree = "<group>"; };
 		6E7F8091A2B3C4D5E6F70818 /* AppleTranslationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleTranslationBridge.swift; sourceTree = "<group>"; };
@@ -147,6 +149,7 @@
 				C421C1E74C2D428C927FB147 /* HomeView.swift */,
 				F500F27C823A44128DD30A47 /* LanguagePickerSheet.swift */,
 				61238AE0F80845388BE96FB6 /* ScanView.swift */,
+				A1SCANCAP7URE000000000002 /* ScanCaptureView.swift */,
 				E3F4A5B6C7D849001ABCDEF0 /* SignStampEditorView.swift */,
 				E4F5A6B7C8D940123456789 /* FullScreenSignatureView.swift */,
 				F5A6B7C8D9E041345678901 /* StampImportView.swift */,
@@ -377,6 +380,7 @@
 				7DF2BE837E6D433C9AE367C6 /* HomeView.swift in Sources */,
 				719034DE66924153B72F13AC /* LanguagePickerSheet.swift in Sources */,
 				71C5240FE0DE4BFCB720266C /* ScanView.swift in Sources */,
+				A1SCANCAP7URE000000000001 /* ScanCaptureView.swift in Sources */,
 				441B0C6E09614B5E8E3B71F6 /* SettingsView.swift in Sources */,
 				5459F00C4C584554ABA377A5 /* SupportingViews.swift in Sources */,
 				81A7BAE4408A4495B240117C /* TranslateView.swift in Sources */,
