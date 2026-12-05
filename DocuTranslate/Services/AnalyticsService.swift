@@ -102,6 +102,8 @@ enum AppAnalytics {
         case "shown": name = "paywall_shown"
         case "started": name = "paywall_purchase_started"
         case "success": name = "paywall_purchase_success"
+        case "cancelled": name = "paywall_cancelled"
+        case "pending": name = "paywall_pending"
         default: name = "paywall_purchase_failed"
         }
         log(name, params)

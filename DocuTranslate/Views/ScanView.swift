@@ -418,23 +418,6 @@ struct ScanView: View {
                             .padding(.bottom, 8)
                             .allowsHitTesting(false)
                     }
-
-                    HStack {
-                        Spacer()
-                        Button {
-                            AppAnalytics.tap("scan_add_page", ["source": "preview"])
-                            vm.showActionSheet = true
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.title2.weight(.semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 44, height: 44)
-                                .background(Color.blue)
-                                .clipShape(Circle())
-                        }
-                        .accessibilityLabel("Add page")
-                        .padding(.trailing, 12)
-                    }
                 }
                 .frame(maxHeight: .infinity)
             }

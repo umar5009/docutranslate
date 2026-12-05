@@ -141,13 +141,14 @@ class ScanViewModel: ObservableObject {
         invalidateExtract()
     }
 
-    func cropPage(at idx: Int, rect: CGRect) {
-        guard idx < session.pages.count else { return }
-        let base = session.pages[idx].displayImage
-        let cropped = scanner.crop(image: base, to: rect)
-        session.pages[idx].baseImage = cropped
-        session.pages[idx].processedImage = processImage(cropped)
-        session.pages[idx].cropRect = rect
+    func cropPage(at idx: Int, corners: [CGPoint]) {
+        guard idx < session.pages.count, corners.count == 4 else { return }
+        let base = session.pages[idx].baseImage ?? session.pages[idx].originalImage
+        let corrected = scanner.applyPerspectiveCorrection(to: base, corners: corners)
+        guard corrected.size.width > 20, corrected.size.height > 20 else { return }
+        session.pages[idx].baseImage = corrected
+        session.pages[idx].processedImage = processImage(corrected)
+        session.pages[idx].renderRevision += 1
         invalidateExtract()
     }
 

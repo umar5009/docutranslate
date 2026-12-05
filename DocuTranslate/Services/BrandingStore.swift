@@ -1,6 +1,7 @@
 import Foundation
 import StoreKit
 import SwiftUI
+import UIKit
 
 @MainActor
 final class BrandingStore: ObservableObject {
@@ -14,6 +15,7 @@ final class BrandingStore: ObservableObject {
     @Published private(set) var watermarkRevision = 0
 
     private let removedKey = "brandingRemovedDocumentIDs"
+    private let pendingRemovalKey = "brandingPendingRemovalDocumentID"
     nonisolated private static let completedKey = "editedSignedStampedDocumentIDs"
     private var product: Product?
     private var updatesTask: Task<Void, Never>?
@@ -21,6 +23,7 @@ final class BrandingStore: ObservableObject {
     private init() {
         updatesTask = Task { await listenForTransactions() }
         Task { await loadProduct() }
+        Task { await finishUnfinishedPurchases() }
     }
 
     nonisolated static func hasRemovedTag(for id: UUID) -> Bool {
@@ -101,14 +104,9 @@ final class BrandingStore: ObservableObject {
     }
 
     func loadProduct() async {
-        do {
-            let products = try await Product.products(for: [Self.productID])
-            if let match = products.first {
-                product = match
-                priceText = match.displayPrice
-            }
-        } catch {
-            priceText = "$0.99"
+        if let match = await StorePurchase.loadProduct(id: Self.productID) {
+            product = match
+            priceText = match.displayPrice
         }
     }
 
@@ -129,12 +127,19 @@ final class BrandingStore: ObservableObject {
             throw BrandingPurchaseError.productUnavailable
         }
 
+        UserDefaults.standard.set(documentID.uuidString, forKey: pendingRemovalKey)
         logPay("pay_purchase_started", source: source)
         AppAnalytics.paywall("started", product: Self.productID, source: source, price: priceText)
         let result: Product.PurchaseResult
         do {
-            result = try await product.purchase()
+            result = try await StorePurchase.buy(product)
         } catch {
+            if StorePurchase.isCancellation(error) {
+                UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
+                logPay("pay_purchase_discarded", source: source)
+                AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
+                throw BrandingPurchaseError.cancelled
+            }
             logPay("pay_purchase_failed", source: source, extra: ["reason": "storekit"])
             AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "storekit")
             throw error
@@ -143,11 +148,13 @@ final class BrandingStore: ObservableObject {
         case .success(let verification):
             let transaction = try checkVerified(verification, source: source)
             markRemoved(documentID)
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
             await transaction.finish()
             logPay("branding_removed", source: source)
             logPay("pay_purchase_success", source: source)
             AppAnalytics.paywall("success", product: Self.productID, source: source, price: priceText)
         case .userCancelled:
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
             logPay("pay_purchase_discarded", source: source)
             AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
             throw BrandingPurchaseError.cancelled
@@ -180,7 +187,7 @@ final class BrandingStore: ObservableObject {
         var ids = Self.removedIDs()
         ids.insert(id.uuidString)
         UserDefaults.standard.set(Array(ids), forKey: removedKey)
-        objectWillChange.send()
+        watermarkRevision += 1
     }
 
     private func checkVerified<T>(_ result: VerificationResult<T>, source: String = "unknown") throws -> T {
@@ -196,10 +203,59 @@ final class BrandingStore: ObservableObject {
 
     private func listenForTransactions() async {
         for await result in Transaction.updates {
-            guard case .verified(let transaction) = result else { continue }
-            guard transaction.productID == Self.productID else { continue }
-            await transaction.finish()
+            await deliver(result)
         }
+    }
+
+    private func finishUnfinishedPurchases() async {
+        for await result in Transaction.unfinished {
+            await deliver(result)
+        }
+    }
+
+    private func deliver(_ result: VerificationResult<StoreKit.Transaction>) async {
+        guard case .verified(let transaction) = result else { return }
+        guard transaction.productID == Self.productID else { return }
+        if let raw = UserDefaults.standard.string(forKey: pendingRemovalKey),
+           let id = UUID(uuidString: raw) {
+            markRemoved(id)
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
+        }
+        await transaction.finish()
+    }
+}
+
+enum StorePurchase {
+    @MainActor
+    static func loadProduct(id: String) async -> Product? {
+        for attempt in 0..<3 {
+            if let product = try? await Product.products(for: [id]).first {
+                return product
+            }
+            if attempt < 2 {
+                try? await Task.sleep(nanoseconds: UInt64(400_000_000 * (attempt + 1)))
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    static func buy(_ product: Product) async throws -> Product.PurchaseResult {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        if let scene {
+            return try await product.purchase(confirmIn: scene)
+        }
+        return try await product.purchase()
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let storeError = error as? StoreKitError, case .userCancelled = storeError { return true }
+        let nsError = error as NSError
+        return nsError.domain == "SKErrorDomain" && nsError.code == 2
     }
 }
 

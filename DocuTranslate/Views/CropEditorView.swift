@@ -14,7 +14,8 @@ struct CropEditorView: View {
     private let handleSize: CGFloat = 26
 
     var image: UIImage {
-        vm.session.pages[pageIndex].displayImage
+        let page = vm.session.pages[pageIndex]
+        return page.baseImage ?? page.originalImage
     }
 
     var body: some View {
@@ -108,6 +109,7 @@ struct CropEditorView: View {
             cornerHandle(pos: $bottomRight, in: size, corner: .bottomRight)
             cornerHandle(pos: $bottomLeft, in: size, corner: .bottomLeft)
         }
+        .coordinateSpace(name: "crop")
     }
 
     private func cropGridLines(in size: CGSize) -> some View {
@@ -145,11 +147,9 @@ struct CropEditorView: View {
         }
         .position(p)
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("crop"))
                 .onChanged { val in
-                    let newX = (val.location.x / size.width).clamped(to: 0...1)
-                    let newY = (val.location.y / size.height).clamped(to: 0...1)
-                    pos.wrappedValue = CGPoint(x: newX, y: newY)
+                    pos.wrappedValue = imageUnit(from: val.location, in: size)
                 }
         )
     }
@@ -178,8 +178,38 @@ struct CropEditorView: View {
 
     // MARK: - Helpers
 
+    /// The photo is aspect-fit inside the crop screen, so handle positions belong to the photo, not the black bars around it.
+    private func fittedImageRect(in viewSize: CGSize) -> CGRect {
+        let photo = image.size
+        guard photo.width > 0, photo.height > 0, viewSize.width > 0, viewSize.height > 0 else {
+            return CGRect(origin: .zero, size: viewSize)
+        }
+        let scale = min(viewSize.width / photo.width, viewSize.height / photo.height)
+        let width = photo.width * scale
+        let height = photo.height * scale
+        return CGRect(
+            x: (viewSize.width - width) / 2,
+            y: (viewSize.height - height) / 2,
+            width: width,
+            height: height
+        )
+    }
+
     private func point(_ normalized: CGPoint, in size: CGSize) -> CGPoint {
-        CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+        let fitted = fittedImageRect(in: size)
+        return CGPoint(
+            x: fitted.minX + normalized.x * fitted.width,
+            y: fitted.minY + normalized.y * fitted.height
+        )
+    }
+
+    private func imageUnit(from location: CGPoint, in viewSize: CGSize) -> CGPoint {
+        let fitted = fittedImageRect(in: viewSize)
+        guard fitted.width > 0, fitted.height > 0 else { return .zero }
+        return CGPoint(
+            x: ((location.x - fitted.minX) / fitted.width).clamped(to: 0...1),
+            y: ((location.y - fitted.minY) / fitted.height).clamped(to: 0...1)
+        )
     }
 
     private func resetHandles() {
@@ -210,13 +240,12 @@ struct CropEditorView: View {
     }
 
     private func applyCrop() {
-        let imgSize = image.size
-        let minX = min(topLeft.x, bottomLeft.x) * imgSize.width
-        let minY = min(topLeft.y, topRight.y) * imgSize.height
-        let maxX = max(topRight.x, bottomRight.x) * imgSize.width
-        let maxY = max(bottomLeft.y, bottomRight.y) * imgSize.height
-        let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        vm.cropPage(at: pageIndex, rect: rect)
+        let width = image.size.width * image.scale
+        let height = image.size.height * image.scale
+        let corners = [topLeft, topRight, bottomRight, bottomLeft].map {
+            CGPoint(x: $0.x * width, y: $0.y * height)
+        }
+        vm.cropPage(at: pageIndex, corners: corners)
         dismiss()
     }
 }

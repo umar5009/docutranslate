@@ -59,14 +59,9 @@ final class AICreditStore: ObservableObject {
     }
 
     func loadProduct() async {
-        do {
-            let products = try await Product.products(for: [Self.productID])
-            if let match = products.first {
-                product = match
-                priceText = match.displayPrice
-            }
-        } catch {
-            priceText = "$0.99"
+        if let match = await StorePurchase.loadProduct(id: Self.productID) {
+            product = match
+            priceText = match.displayPrice
         }
     }
 
@@ -83,8 +78,13 @@ final class AICreditStore: ObservableObject {
         AppAnalytics.paywall("started", product: Self.productID, source: source, price: priceText)
         let result: Product.PurchaseResult
         do {
-            result = try await product.purchase()
+            result = try await StorePurchase.buy(product)
         } catch {
+            if StorePurchase.isCancellation(error) {
+                AppAnalytics.log("ai_credit_cancelled", ["source": source, "reason": "user_cancelled"])
+                AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
+                throw AICreditPurchaseError.cancelled
+            }
             AppAnalytics.log("ai_credit_purchase_failed", ["source": source, "reason": "storekit"])
             AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "storekit")
             throw error
@@ -97,11 +97,11 @@ final class AICreditStore: ObservableObject {
             AppAnalytics.log("ai_credit_purchase_success", ["source": source, "balance": balance, "price": priceText])
             AppAnalytics.paywall("success", product: Self.productID, source: source, price: priceText)
         case .userCancelled:
-            AppAnalytics.log("ai_credit_purchase_failed", ["source": source, "reason": "user_cancelled"])
+            AppAnalytics.log("ai_credit_cancelled", ["source": source, "reason": "user_cancelled"])
             AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
             throw AICreditPurchaseError.cancelled
         case .pending:
-            AppAnalytics.log("ai_credit_purchase_failed", ["source": source, "reason": "pending"])
+            AppAnalytics.log("ai_credit_pending", ["source": source, "reason": "pending"])
             AppAnalytics.paywall("pending", product: Self.productID, source: source, price: priceText, reason: "pending")
             throw AICreditPurchaseError.pending
         @unknown default:

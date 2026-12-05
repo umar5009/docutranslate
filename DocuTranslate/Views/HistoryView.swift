@@ -687,8 +687,10 @@ struct HistoryView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(folder?.name ?? "Folder")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarRole(.editor)
         .onAppear { AppAnalytics.tap("history_folder_open") }
         .background(FolderDismissOnDelete(folderID: folderID))
+        .background(OuterNavigationBarHidden())
         .toolbar {
             if let folder {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -748,6 +750,45 @@ struct HistoryDayGroup: Identifiable {
             formatter.setLocalizedDateFormatFromTemplate("EEEE, MMM d, yyyy")
         }
         return formatter.string(from: day)
+    }
+}
+
+/// History sits in the More tab's navigation bar. Opening a folder adds a second bar, so two back buttons appear. This hides the outer one while the folder is open.
+private struct OuterNavigationBarHidden: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+
+    final class Controller: UIViewController {
+        private weak var outer: UINavigationController?
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            let bars = navigationControllers
+            guard bars.count > 1 else { return }
+            let outer = bars[bars.count - 1]
+            self.outer = outer
+            outer.setNavigationBarHidden(true, animated: false)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            outer?.setNavigationBarHidden(false, animated: false)
+            outer = nil
+        }
+
+        private var navigationControllers: [UINavigationController] {
+            var found: [UINavigationController] = []
+            var current: UIViewController? = self
+            while let controller = current {
+                if let navigation = controller.navigationController, !found.contains(where: { $0 === navigation }) {
+                    found.append(navigation)
+                    current = navigation
+                } else {
+                    current = controller.parent
+                }
+            }
+            return found
+        }
     }
 }
 
