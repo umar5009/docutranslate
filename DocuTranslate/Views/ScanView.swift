@@ -114,7 +114,9 @@ struct ScanView: View {
                     Task { await vm.addFromFile(url: url) }
                 })
             }
-            .fullScreenCover(isPresented: $vm.showCropEditor) {
+            .fullScreenCover(isPresented: $vm.showCropEditor, onDismiss: {
+                Task { await vm.cropEditorDismissed() }
+            }) {
                 if let idx = vm.editingPageIndex {
                     CropEditorView(vm: vm, pageIndex: idx)
                 }

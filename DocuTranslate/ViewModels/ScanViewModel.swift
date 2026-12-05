@@ -28,6 +28,7 @@ class ScanViewModel: ObservableObject {
     private var cachedExtract: String?
     private var acknowledgedPageCount = 0
     private var hasEnteredEditor = false
+    private var offerAssistantAfterCrop = false
 
     // MARK: - Add pages
 
@@ -68,19 +69,36 @@ class ScanViewModel: ObservableObject {
         showCropEditor = true
     }
 
-    /// Shows the scan editor, then the crop screen once any closing camera or picker has finished dismissing.
+    /// Crops first. The assistant choice is shown after the crop closes, and only then the editor.
     func revealEditorThenCrop(at index: Int) async {
         editorTab = .filters
-        revealEditor()
-        guard session.pages.indices.contains(index) else { return }
+        if !hasEnteredEditor {
+            awaitingImportChoice = true
+            offerAssistantAfterCrop = true
+        }
+        guard session.pages.indices.contains(index) else {
+            offerAssistantAfterCrop = false
+            if !session.pages.isEmpty { revealEditor() }
+            return
+        }
         try? await Task.sleep(nanoseconds: 450_000_000)
         openCropEditor(at: index)
+    }
+
+    func cropEditorDismissed() async {
+        guard offerAssistantAfterCrop else { return }
+        offerAssistantAfterCrop = false
+        await presentImportIntent()
     }
 
     func presentImportIntent() async {
         let count = session.pages.count
         guard count > acknowledgedPageCount else {
-            if session.pages.isEmpty { awaitingImportChoice = false }
+            if session.pages.isEmpty {
+                awaitingImportChoice = false
+            } else if !hasEnteredEditor {
+                revealEditor()
+            }
             return
         }
         if !hasEnteredEditor {
@@ -297,6 +315,7 @@ class ScanViewModel: ObservableObject {
         cachedExtract = nil
         acknowledgedPageCount = 0
         hasEnteredEditor = false
+        offerAssistantAfterCrop = false
         awaitingImportChoice = false
         showImportIntent = false
     }
