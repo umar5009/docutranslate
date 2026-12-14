@@ -323,7 +323,7 @@ struct TranslatedDocument: Identifiable, Codable {
         thumbnailData.flatMap { UIImage(data: $0) }
     }
 
-    /// A diagonal watermark. The first three edited, signed, or stamped documents stay clean.
+    /// Bottom watermark. The first processed document stays clean. Later ones keep the badge until it is paid for.
     var showsBrandingTag: Bool {
         BrandingStore.showsPaywallWatermark(for: self)
     }

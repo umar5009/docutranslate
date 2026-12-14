@@ -15,6 +15,9 @@ struct ScanView: View {
     @State private var showAICredits = false
     @State private var waitingForImportedPage = false
     @State private var fileImportStarted = false
+    @State private var showEditMenu = false
+    @State private var showFilterSheet = false
+    @State private var showAdjustSheet = false
 
     var body: some View {
         NavigationStack {
@@ -340,92 +343,133 @@ struct ScanView: View {
 
     private var scanEditor: some View {
         VStack(spacing: 0) {
-            pagePreviewArea
-            editorToolPanel
-            editorBottomBar
-            editorActionBar
-        }
-        .background(Color(.systemGroupedBackground))
-    }
+            ZStack(alignment: .topLeading) {
+                DocumentPageScroller(
+                    pages: vm.session.pages.map(\.displayImage),
+                    page: pageBinding,
+                    revision: vm.session.pages.reduce(0) { $0 + $1.renderRevision }
+                )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.opacity(0.92))
 
-    private var pagePreviewArea: some View {
-        VStack(spacing: 0) {
-            if let idx = vm.currentPageIndex, idx < vm.session.pages.count {
-                let page = vm.session.pages[idx]
-
-                ZStack {
-                    Color.black.opacity(0.92)
-
-                    Button {
-                        AppAnalytics.tap("scan_open_preview")
-                        showFullPreview = true
-                    } label: {
-                        Image(uiImage: page.displayImage)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .id("\(page.id.uuidString)-\(page.renderRevision)")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.plain)
-
-                    VStack {
-                        HStack {
-                            if page.wasEnhanced && page.processedImage != nil {
-                                Label("Enhanced", systemImage: "sparkles")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.green.opacity(0.85))
-                                    .clipShape(Capsule())
-                                    .allowsHitTesting(false)
-                            }
-                            Spacer()
-                            Button {
-                                AppAnalytics.tap("scan_toggle_preview")
-                                vm.toggleBeforeAfter()
-                            } label: {
-                                Image(systemName: "eye")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .padding(8)
-                                    .background(Color.white.opacity(0.18))
-                                    .clipShape(Circle())
-                            }
-                            Button {
-                                AppAnalytics.tap("scan_open_preview")
-                                showFullPreview = true
-                            } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .padding(8)
-                                    .background(Color.white.opacity(0.18))
-                                    .clipShape(Circle())
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                        Spacer()
-                            .allowsHitTesting(false)
-                        Text("Tap to preview · Pinch to zoom")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundColor(.white.opacity(0.9))
+                if let idx = vm.currentPageIndex, idx < vm.session.pages.count {
+                    let page = vm.session.pages[idx]
+                    if page.wasEnhanced && page.processedImage != nil {
+                        Label("Enhanced", systemImage: "sparkles")
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.45), in: Capsule())
-                            .padding(.bottom, 8)
+                            .background(Color.green.opacity(0.85))
+                            .clipShape(Capsule())
+                            .padding(12)
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(maxHeight: .infinity)
             }
 
-            pageThumbnailStrip
+            if showFilterSheet {
+                filterScrollPanel
+            } else if showAdjustSheet {
+                adjustPanel
+                    .frame(maxHeight: 320)
+            } else {
+                Text(vm.session.pages.count > 1
+                     ? "Scroll the page · Swipe for the next page"
+                     : "Scroll the page · Pinch to zoom")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 6)
+
+                pageThumbnailStrip
+
+                Button {
+                    AppAnalytics.tap("scan_edit_menu")
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showEditMenu = true }
+                } label: {
+                    Label("Edit", systemImage: "chevron.up")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Color.blue)
+                        .cornerRadius(14)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
         }
+        .background(Color(.systemGroupedBackground))
+        .overlay {
+            if showEditMenu {
+                ScanEditMenu(
+                    onSelect: performEditAction,
+                    onClose: { withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showEditMenu = false } }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showEditMenu)
+    }
+
+    private func performEditAction(_ action: ScanEditAction) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showEditMenu = false }
+        switch action {
+        case .filters:
+            AppAnalytics.tap("scan_editor_tab", ["tab": "Filters"])
+            showFilterSheet = true
+        case .adjust:
+            AppAnalytics.tap("scan_editor_tab", ["tab": "Adjust"])
+            showAdjustSheet = true
+        case .crop:
+            AppAnalytics.tap("scan_crop")
+            if let idx = vm.currentPageIndex {
+                vm.editingPageIndex = idx
+                vm.showCropEditor = true
+            }
+        case .rotate:
+            AppAnalytics.tap("scan_editor_tab", ["tab": "Rotate"])
+            if let idx = vm.currentPageIndex { vm.rotatePage(at: idx) }
+        case .edit:
+            AppAnalytics.tap("scan_edit_document")
+            vm.documentEditorMode = .edit
+            vm.showDocumentEditor = true
+        case .highlight:
+            AppAnalytics.tap("scan_highlight_document")
+            vm.documentEditorMode = .markup
+            vm.showDocumentEditor = true
+        case .sign:
+            AppAnalytics.tap("scan_sign_stamp")
+            confirmScanSign()
+        case .translate:
+            AppAnalytics.tap("scan_translate")
+            vm.showTranslateSheet = true
+        case .save:
+            AppAnalytics.tap("scan_save_history")
+            Task {
+                if let prepared = await vm.exportToHistory() {
+                    appState.addDocument(
+                        prepared.0,
+                        images: prepared.1,
+                        confirmProtection: true,
+                        revealAfter: true
+                    )
+                }
+            }
+        case .original:
+            AppAnalytics.tap("scan_toggle_preview")
+            vm.toggleBeforeAfter()
+        case .delete:
+            AppAnalytics.tap("scan_editor_tab", ["tab": "Delete"])
+            if let idx = vm.currentPageIndex { vm.deletePage(at: idx) }
+        }
+    }
+
+    private var pageBinding: Binding<Int> {
+        Binding(
+            get: { min(vm.currentPageIndex ?? 0, max(vm.session.pages.count - 1, 0)) },
+            set: { vm.currentPageIndex = $0 }
+        )
     }
 
     private var pageThumbnailStrip: some View {
@@ -482,18 +526,6 @@ struct ScanView: View {
         .background(Color(.systemBackground))
     }
 
-    @ViewBuilder
-    private var editorToolPanel: some View {
-        switch vm.editorTab {
-        case .filters:
-            filterScrollPanel
-        case .adjust:
-            adjustPanel
-        case .rotate, .delete:
-            EmptyView()
-        }
-    }
-
     private var filterScrollPanel: some View {
         VStack(spacing: 8) {
             HStack {
@@ -503,6 +535,8 @@ struct ScanView: View {
                 Text("Swipe for \(ScanFilter.allCases.count) styles →")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                Button("Done") { showFilterSheet = false }
+                    .font(.subheadline.weight(.semibold))
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
@@ -543,6 +577,8 @@ struct ScanView: View {
                 Text("Adjust")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                Button("Done") { showAdjustSheet = false }
+                    .font(.subheadline.weight(.semibold))
                 Button("Crop") {
                     AppAnalytics.tap("scan_crop")
                     if let idx = vm.currentPageIndex {
@@ -555,6 +591,7 @@ struct ScanView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
 
+            ScrollView {
             VStack(spacing: 8) {
                 Toggle(isOn: $vm.session.autoEnhance) {
                     Label("Auto Deblur & Sharpen", systemImage: "sparkles")
@@ -591,126 +628,146 @@ struct ScanView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
+            }
         }
         .background(Color(.systemBackground))
     }
+}
 
-    private var editorBottomBar: some View {
-        HStack(spacing: 0) {
-            ForEach(ScanEditorTab.allCases) { tab in
-                Button {
-                    AppAnalytics.tap("scan_editor_tab", ["tab": tab.rawValue])
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        switch tab {
-                        case .rotate, .delete:
-                            handleEditorTabAction(tab)
-                        case .adjust, .filters:
-                            vm.editorTab = tab
+private enum ScanEditAction: String, CaseIterable, Identifiable {
+    case filters, adjust, crop, rotate, edit, highlight, sign, translate, save, original, delete
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .filters: return "Filters"
+        case .adjust: return "Adjust"
+        case .crop: return "Crop"
+        case .rotate: return "Rotate"
+        case .edit: return "Edit text"
+        case .highlight: return "Highlight"
+        case .sign: return "Sign & Stamp"
+        case .translate: return "Translate"
+        case .save: return "Save"
+        case .original: return "Original"
+        case .delete: return "Delete page"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .filters: return "camera.filters"
+        case .adjust: return "slider.horizontal.3"
+        case .crop: return "crop"
+        case .rotate: return "rotate.right"
+        case .edit: return "pencil.and.outline"
+        case .highlight: return "highlighter"
+        case .sign: return "signature"
+        case .translate: return "globe"
+        case .save: return "square.and.arrow.down"
+        case .original: return "eye"
+        case .delete: return "trash"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .filters: return .blue
+        case .adjust: return .orange
+        case .crop: return .green
+        case .rotate: return .indigo
+        case .edit: return .blue
+        case .highlight: return Color(red: 0.72, green: 0.42, blue: 0.05)
+        case .sign: return .purple
+        case .translate: return .cyan
+        case .save: return .blue
+        case .original: return .secondary
+        case .delete: return .red
+        }
+    }
+}
+
+private struct ScanEditMenu: View {
+    var onSelect: (ScanEditAction) -> Void
+    var onClose: () -> Void
+
+    private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+    private var actions: [ScanEditAction] { ScanEditAction.allCases.filter { $0 != .delete } }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Edit document")
+                            .font(.title3.weight(.semibold))
+                        Text("Choose an action. The page stays in view.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(Color(.systemGray5), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(actions) { action in
+                        Button {
+                            onSelect(action)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: action.icon)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(action.tint)
+                                    .frame(width: 34, height: 34)
+                                    .background(action.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(action.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
+                        .buttonStyle(.plain)
                     }
+                }
+
+                Button {
+                    onSelect(.delete)
                 } label: {
-                    VStack(spacing: 5) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 20, weight: .medium))
-                        Text(tab.rawValue)
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundColor(vm.editorTab == tab ? .blue : .primary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    Label("Delete page", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
+            .padding(16)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 24, y: 8)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
-        .background(Color(.systemBackground))
-        .overlay(alignment: .top) { Divider() }
-    }
-
-    private func handleEditorTabAction(_ tab: ScanEditorTab) {
-        guard let idx = vm.currentPageIndex else { return }
-        switch tab {
-        case .adjust:
-            if let idx = vm.currentPageIndex {
-                vm.editingPageIndex = idx
-                vm.showCropEditor = true
-            }
-        case .rotate:
-            vm.rotatePage(at: idx)
-        case .delete:
-            vm.deletePage(at: idx)
-        case .filters:
-            break
-        }
-    }
-
-    private var editorActionBar: some View {
-        VStack(spacing: 10) {
-            DocumentEditorLaunchRow(
-                onEdit: {
-                    AppAnalytics.tap("scan_edit_document")
-                    vm.documentEditorMode = .edit
-                    vm.showDocumentEditor = true
-                },
-                onHighlight: {
-                    AppAnalytics.tap("scan_highlight_document")
-                    vm.documentEditorMode = .markup
-                    vm.showDocumentEditor = true
-                }
-            )
-
-            Button {
-                AppAnalytics.tap("scan_sign_stamp")
-                confirmScanSign()
-            } label: {
-                Label("Sign & Stamp", systemImage: "signature")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.purple)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(Color.purple.opacity(0.1))
-                    .cornerRadius(12)
-            }
-
-            HStack(spacing: 12) {
-                Button {
-                    AppAnalytics.tap("scan_translate")
-                    vm.showTranslateSheet = true
-                } label: {
-                    Label("Translate", systemImage: "globe")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.blue)
-                        .cornerRadius(14)
-                }
-
-                Button {
-                    AppAnalytics.tap("scan_save_history")
-                    Task {
-                        if let prepared = await vm.exportToHistory() {
-                            appState.addDocument(
-                                prepared.0,
-                                images: prepared.1,
-                                confirmProtection: true,
-                                revealAfter: true
-                            )
-                        }
-                    }
-                } label: {
-                    Label("Save", systemImage: "clock.arrow.circlepath")
-                        .font(.headline)
-                        .foregroundColor(.blue)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.blue.opacity(0.1))
-                        .cornerRadius(14)
-                }
-            }
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 12)
-        .background(Color(.systemGroupedBackground))
     }
 }
 
@@ -724,8 +781,7 @@ struct FilterChip: View {
     private var accent: Color { Color(hex: filter.accentHex) }
 
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
+        VStack(spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(isSelected ? accent.opacity(0.25) : Color(.systemGray5))
@@ -755,8 +811,10 @@ struct FilterChip: View {
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(isSelected ? accent : Color.clear, lineWidth: 2)
             )
-        }
-        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .highPriorityGesture(TapGesture().onEnded { action() })
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(filter.rawValue)
         .animation(.spring(response: 0.25, dampingFraction: 0.75), value: isSelected)
     }
 }

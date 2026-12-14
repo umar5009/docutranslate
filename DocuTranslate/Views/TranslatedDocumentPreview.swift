@@ -154,10 +154,8 @@ struct TranslatedDocumentPreview: View {
                                     AppAnalytics.tap("watermark_paywall", ["source": "preview"])
                                     showPaywall = true
                                 }
-                                .allowsHitTesting(false)
                             }
                         }
-                        .allowsHitTesting(false)
                     }
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)

@@ -272,6 +272,85 @@ struct SavedExportAlert: View {
     }
 }
 
+struct ShareFormatRequest: Identifiable {
+    let id = UUID()
+    let document: TranslatedDocument
+    let images: [UIImage]
+    let password: String?
+}
+
+struct ShareFormatMenu: View {
+    var locksPDF: Bool
+    var onSelect: (ShareFileKind) -> Void
+    var onClose: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Share document")
+                            .font(.title3.weight(.semibold))
+                        Text(locksPDF
+                             ? "PDF is locked with your code. Image files are not locked."
+                             : "Choose how to send this document.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(Color(.systemGray5), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+
+                ForEach(ShareFileKind.allCases) { kind in
+                    Button {
+                        onSelect(kind)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: kind.icon)
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.blue)
+                                .frame(width: 36, height: 36)
+                                .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(kind.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(kind.detail)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 24, y: 8)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
 struct ActivityShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 

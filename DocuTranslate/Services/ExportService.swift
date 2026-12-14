@@ -3,6 +3,38 @@ import UIKit
 import PDFKit
 import Photos
 
+enum ShareFileKind: String, CaseIterable, Identifiable {
+    case pdf
+    case jpeg
+    case png
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pdf: return "Share as PDF"
+        case .jpeg: return "Share as images"
+        case .png: return "Share as PNG"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .pdf: return "One file, every page"
+        case .jpeg: return "A JPEG for each page"
+        case .png: return "A PNG for each page"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .pdf: return "doc.richtext"
+        case .jpeg: return "photo"
+        case .png: return "photo.on.rectangle"
+        }
+    }
+}
+
 // MARK: - Export Service
 
 class ExportService {
@@ -76,66 +108,111 @@ class ExportService {
 
     /// Writes a PDF (with stamps/signatures when present) for the iOS share sheet.
     func makeShareFile(document: TranslatedDocument, images: [UIImage], password: String? = nil) async throws -> URL {
+        let files = try await makeShareFiles(document: document, images: images, kind: .pdf, password: password)
+        guard let first = files.first else { throw ExportError.renderFailed }
+        return first
+    }
+
+    /// Share files in the form the user picked. Each page keeps its own shape, edge to edge.
+    func makeShareFiles(
+        document: TranslatedDocument,
+        images: [UIImage],
+        kind: ShareFileKind,
+        password: String? = nil
+    ) async throws -> [URL] {
         var pages = images
         if pages.isEmpty {
             pages = imagesForSigning(document, existing: [], preferExisting: document.wasSigned == true)
         }
         pages = DocumentBranding.apply(pages, to: document)
-        if let password, !password.isEmpty {
-            let name = sanitizedFileName("\(document.fileName)_\(document.targetLanguage.code)")
-            return try makeLockedPDF(images: pages, password: password, name: name)
+        let name = sanitizedFileName("\(document.fileName)_\(document.targetLanguage.code)")
+        switch kind {
+        case .pdf:
+            if let password, !password.isEmpty {
+                return [try writeLockedFullBleedPDF(images: pages, password: password, name: name)]
+            }
+            if pages.isEmpty {
+                return [try await makePDF(doc: document, images: nil, name: name)]
+            }
+            return [try writeFullBleedPDF(images: pages, name: name)]
+        case .jpeg, .png:
+            guard !pages.isEmpty else { throw ExportError.renderFailed }
+            return try writeRasterPages(pages, name: name, kind: kind)
         }
-        return try await export(
-            document: document,
-            as: .pdf,
-            scannedImages: pages.isEmpty ? nil : pages
-        )
     }
 
     func makeLockedPDF(images: [UIImage], password: String, name: String) throws -> URL {
-        let pages = images.isEmpty ? renderTextPages(TranslatedDocument(
-            fileName: name,
-            originalLanguage: Language.all[0],
-            targetLanguage: Language.all[0],
-            documentType: .pdf,
-            translatedText: "",
-            originalText: ""
-        )) : images
-        guard !pages.isEmpty else { throw ExportError.renderFailed }
+        try writeLockedFullBleedPDF(images: images, password: password, name: name)
+    }
+
+    private func writeFullBleedPDF(images: [UIImage], name: String) throws -> URL {
+        guard !images.isEmpty else { throw ExportError.renderFailed }
         let url = tmp(name, "pdf")
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
-        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let document = PDFDocument()
+        for image in images {
+            guard let page = PDFPage(image: image) else { throw ExportError.renderFailed }
+            document.insert(page, at: document.pageCount)
+        }
+        guard document.write(to: url) else { throw ExportError.renderFailed }
+        return url
+    }
+
+    private func writeLockedFullBleedPDF(images: [UIImage], password: String, name: String) throws -> URL {
+        guard !images.isEmpty else { throw ExportError.renderFailed }
+        let url = tmp(name, "pdf")
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        var first = pageBox(for: images[0])
         let info = [
             kCGPDFContextUserPassword: password,
             kCGPDFContextOwnerPassword: password
         ] as CFDictionary
         guard let consumer = CGDataConsumer(url: url as CFURL),
-              let context = CGContext(consumer: consumer, mediaBox: &box, info) else {
+              let context = CGContext(consumer: consumer, mediaBox: &first, info) else {
             throw ExportError.renderFailed
         }
-        for image in pages {
-            context.beginPDFPage(nil)
+        for image in images {
+            var media = pageBox(for: image)
+            let boxData = NSData(bytes: &media, length: MemoryLayout<CGRect>.size)
+            context.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
             context.saveGState()
-            context.translateBy(x: 0, y: box.height)
+            context.translateBy(x: 0, y: media.height)
             context.scaleBy(x: 1, y: -1)
             UIGraphicsPushContext(context)
-            let margin: CGFloat = 20
-            let maxW = box.width - margin * 2
-            let maxH = box.height - margin * 2
-            let scale = min(maxW / max(image.size.width, 1), maxH / max(image.size.height, 1))
-            let width = image.size.width * scale
-            let height = image.size.height * scale
-            let x = (box.width - width) / 2
-            let y = (box.height - height) / 2
-            image.draw(in: CGRect(x: x, y: y, width: width, height: height))
+            image.draw(in: CGRect(origin: .zero, size: media.size))
             UIGraphicsPopContext()
             context.restoreGState()
             context.endPDFPage()
         }
         context.closePDF()
         return url
+    }
+
+    private func pageBox(for image: UIImage) -> CGRect {
+        CGRect(x: 0, y: 0, width: max(image.size.width, 1), height: max(image.size.height, 1))
+    }
+
+    private func writeRasterPages(_ images: [UIImage], name: String, kind: ShareFileKind) throws -> [URL] {
+        let ext = kind == .png ? "png" : "jpg"
+        var urls: [URL] = []
+        for (index, image) in images.enumerated() {
+            let pageName = images.count == 1 ? name : "\(name)_\(index + 1)"
+            let url = tmp(pageName, ext)
+            let data: Data?
+            if kind == .png {
+                data = image.pngData()
+            } else {
+                data = image.jpegData(compressionQuality: 0.92)
+            }
+            guard let data else { throw ExportError.renderFailed }
+            try data.write(to: url)
+            urls.append(url)
+        }
+        return urls
     }
 
     // MARK: - Save Destinations
@@ -249,23 +326,10 @@ class ExportService {
     private func makePDF(doc: TranslatedDocument, images: [UIImage]?, name: String) async throws -> URL {
         let url = tmp(name, "pdf")
         let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        if let images, !images.isEmpty {
+            return try writeFullBleedPDF(images: images, name: name)
+        }
         let data = UIGraphicsPDFRenderer(bounds: pageRect).pdfData { ctx in
-            if let images, !images.isEmpty {
-                for image in images {
-                    ctx.beginPage()
-                    let margin: CGFloat = 20
-                    let maxW = pageRect.width - margin * 2
-                    let maxH = pageRect.height - margin * 2
-                    let scale = min(maxW / image.size.width, maxH / image.size.height)
-                    let w = image.size.width * scale
-                    let h = image.size.height * scale
-                    let x = (pageRect.width - w) / 2
-                    let y = (pageRect.height - h) / 2
-                    image.draw(in: CGRect(x: x, y: y, width: w, height: h))
-                }
-                return
-            }
-
             ctx.beginPage()
             let style = NSMutableParagraphStyle(); style.lineSpacing = 4
             let bodyAttr: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 11), .foregroundColor: UIColor.black, .paragraphStyle: style]

@@ -152,7 +152,7 @@ class ScanViewModel: ObservableObject {
 
     func rotatePage(at idx: Int) {
         guard idx < session.pages.count else { return }
-        let base = session.pages[idx].displayImage
+        let base = session.pages[idx].baseImage ?? session.pages[idx].originalImage
         let rotated = scanner.rotate(image: base, degrees: 90)
         session.pages[idx].baseImage = rotated
         session.pages[idx].processedImage = processImage(rotated)
@@ -241,16 +241,18 @@ class ScanViewModel: ObservableObject {
     }
 
     private func processImage(_ image: UIImage, forceEnhance: Bool = false) -> UIImage {
-        var result = image
-        if session.autoEnhance || forceEnhance {
-            result = scanner.enhanceDocument(result, strength: session.sharpness)
-        }
-        return scanner.applyFilter(
+        let filtered = scanner.applyFilter(
             session.filter,
-            to: result,
+            to: image,
             brightness: session.brightness,
             contrast: session.contrast
         )
+        // Original stays the untouched page. Other filters are applied first,
+        // then a light sharpen, so the chosen look is not washed out.
+        let shouldSharpen = forceEnhance || (session.autoEnhance && session.filter != .none)
+        guard shouldSharpen else { return filtered }
+        let strength = forceEnhance ? session.sharpness : min(session.sharpness, 0.35)
+        return scanner.enhanceDocument(filtered, strength: strength)
     }
 
     // MARK: - OCR

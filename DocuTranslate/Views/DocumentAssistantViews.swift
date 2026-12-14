@@ -886,9 +886,7 @@ struct DocumentSummarySheet: View {
                 return
             }
         }
-        if package.marked {
-            BrandingStore.recordCompletedDocument(package.documentID)
-        }
+        BrandingStore.recordCompletedDocument(package.documentID)
         let document = BrandingStore.documentForShare(
             id: package.documentID,
             fileName: briefing.title,

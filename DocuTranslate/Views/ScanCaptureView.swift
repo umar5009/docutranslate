@@ -43,10 +43,6 @@ struct ScanCaptureView: View {
             Button("Cancel", role: .cancel) {}
         }
         .task { await camera.prepare() }
-        .onChange(of: camera.autoScanToken) { _, token in
-            guard token > 0 else { return }
-            takePhoto()
-        }
     }
 
     private var cameraScreen: some View {
@@ -56,7 +52,11 @@ struct ScanCaptureView: View {
                 .allowsHitTesting(false)
             if camera.outline.count == 4 {
                 DocumentOutline(points: camera.outline, aspect: camera.outlineAspect)
-                    .stroke(Color.green, style: StrokeStyle(lineWidth: 3, lineJoin: .round))
+                    .fill(Color.green.opacity(0.22))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                DocumentOutline(points: camera.outline, aspect: camera.outlineAspect)
+                    .stroke(Color.green, style: StrokeStyle(lineWidth: 4, lineJoin: .round))
                     .shadow(color: .black.opacity(0.85), radius: 2)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
@@ -185,8 +185,8 @@ struct ScanCaptureView: View {
     private var captureHint: String {
         if camera.denied { return "Camera access is off. Allow it in Settings, or import a document." }
         if let captureError { return captureError }
-        if camera.outline.count == 4 { return "Page found. Hold steady to scan." }
-        return "Fit the whole page in the frame. Hold steady to scan, or tap the shutter."
+        if camera.outline.count == 4 { return "Document found. Tap the shutter when it looks right." }
+        return "Fit the whole page in the frame, then tap the shutter."
     }
 
     private func takePhoto() {
@@ -194,13 +194,15 @@ struct ScanCaptureView: View {
         AppAnalytics.tap("scan_capture_shutter")
         captureError = nil
         checking = true
+        let liveCorners = camera.outline
+        let liveAspect = camera.outlineAspect
         camera.setAutoScan(false)
         camera.capture { image in
-            Task { await inspect(image) }
+            Task { await inspect(image, liveCorners: liveCorners, liveAspect: liveAspect) }
         }
     }
 
-    private func inspect(_ image: UIImage) async {
+    private func inspect(_ image: UIImage, liveCorners: [CGPoint], liveAspect: CGFloat) async {
         guard image.size.width > 2, image.size.height > 2 else {
             checking = false
             captureError = "Couldn't take the photo. Tap the shutter again."
@@ -208,7 +210,11 @@ struct ScanCaptureView: View {
             AppAnalytics.log("scan_capture_failed")
             return
         }
-        let page = await ScannerService.shared.qualifiedDocumentImage(from: image) ?? image
+        let page = await ScannerService.shared.straightenedScan(
+            from: image,
+            liveCorners: liveCorners,
+            liveAspect: liveAspect
+        )
         checking = false
         captureError = nil
         AppAnalytics.log("scan_capture_accepted")
@@ -309,7 +315,6 @@ final class DocumentCameraBridge: ObservableObject {
     @Published var denied = false
     @Published var outline: [CGPoint] = []
     @Published var outlineAspect: CGFloat = 0.75
-    @Published var autoScanToken = 0
 
     func prepare() async {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
@@ -343,9 +348,8 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
     private var configured = false
     private var autoScanEnabled = true
     private var detecting = false
-    private var stableCount = 0
-    private var previousCorners: [CGPoint]?
     private var lastDetect = CFAbsoluteTime(0)
+    private var missedDetections = 0
     private var cgOrientation: CGImagePropertyOrientation = .right
     private var latestSample: CMSampleBuffer?
     private let sampleLock = NSLock()
@@ -378,6 +382,12 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
         sampleLock.lock()
         cgOrientation = orientation
         sampleLock.unlock()
+        applyPreviewRotation()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        applyPreviewRotation()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -400,8 +410,7 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
         videoQueue.async { [weak self] in
             guard let self else { return }
             self.autoScanEnabled = enabled
-            self.stableCount = 0
-            self.previousCorners = nil
+            self.missedDetections = 0
             if enabled {
                 DispatchQueue.main.async { self.bridge?.outline = [] }
             }
@@ -451,7 +460,7 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
         sampleLock.unlock()
 
         let now = CFAbsoluteTimeGetCurrent()
-        guard autoScanEnabled, !detecting, now - lastDetect > 0.4 else { return }
+        guard autoScanEnabled, !detecting, now - lastDetect > 0.22 else { return }
         lastDetect = now
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let image = uprightImage(from: buffer, orientation: orientation) else { return }
@@ -511,19 +520,29 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
     }
 
     private func applyPhotoRotation() {
-        sampleLock.lock()
-        let orientation = cgOrientation
-        sampleLock.unlock()
-        let angle: CGFloat
-        switch orientation {
-        case .left: angle = 270
-        case .down: angle = 180
-        case .up: angle = 0
-        default: angle = 90
-        }
+        let angle = currentRotationAngle()
         guard let connection = photoOutput.connection(with: .video),
               connection.isVideoRotationAngleSupported(angle) else { return }
         connection.videoRotationAngle = angle
+    }
+
+    private func applyPreviewRotation() {
+        let angle = currentRotationAngle()
+        guard let connection = preview?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+
+    private func currentRotationAngle() -> CGFloat {
+        sampleLock.lock()
+        let orientation = cgOrientation
+        sampleLock.unlock()
+        switch orientation {
+        case .left: return 270
+        case .down: return 180
+        case .up: return 0
+        default: return 90
+        }
     }
 
     private func noteDetection(_ corners: [CGPoint]?, image: UIImage) {
@@ -534,33 +553,18 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
             height: CGFloat(image.cgImage?.height ?? Int(image.size.height))
         )
         guard let corners, corners.count == 4, pixelSize.width > 1, pixelSize.height > 1 else {
-            stableCount = 0
-            previousCorners = nil
-            DispatchQueue.main.async { self.bridge?.outline = [] }
+            missedDetections += 1
+            if missedDetections >= 4 {
+                DispatchQueue.main.async { self.bridge?.outline = [] }
+            }
             return
         }
-        if let previousCorners, sameQuad(previousCorners, corners, size: pixelSize) {
-            stableCount += 1
-        } else {
-            stableCount = 1
-        }
-        previousCorners = corners
+        missedDetections = 0
         let normalized = corners.map { CGPoint(x: $0.x / pixelSize.width, y: $0.y / pixelSize.height) }
         let aspect = pixelSize.width / pixelSize.height
         DispatchQueue.main.async {
             self.bridge?.outline = normalized
             self.bridge?.outlineAspect = aspect
-        }
-        guard stableCount >= 3 else { return }
-        autoScanEnabled = false
-        stableCount = 0
-        DispatchQueue.main.async { self.bridge?.autoScanToken += 1 }
-    }
-
-    private func sameQuad(_ first: [CGPoint], _ second: [CGPoint], size: CGSize) -> Bool {
-        let limit = max(size.width, size.height) * 0.04
-        return first.allSatisfy { point in
-            second.contains { hypot(point.x - $0.x, point.y - $0.y) <= limit }
         }
     }
 
@@ -596,8 +600,8 @@ final class DocumentCameraController: UIViewController, AVCapturePhotoCaptureDel
     private func uprightImage(from buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> UIImage? {
         var image = CIImage(cvPixelBuffer: buffer).oriented(orientation)
         let longest = max(image.extent.width, image.extent.height)
-        if longest > 1600 {
-            let scale = 1600 / longest
+        if longest > 1280 {
+            let scale = 1280 / longest
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
         guard let cg = ciContext.createCGImage(image, from: image.extent) else { return nil }

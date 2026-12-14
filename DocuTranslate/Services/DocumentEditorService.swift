@@ -1,3 +1,4 @@
+import CoreText
 import UIKit
 import Vision
 
@@ -259,12 +260,12 @@ final class DocumentEditorService {
             if unionRect.width > rect.width + 1 || unionRect.height > rect.height + 1 {
                 fillBackground(in: unionRect, page: page, pageSize: pageSize, context: context, paperHex: element.fillHex)
             }
-            drawWrappedReplacement(element, in: unionRect, pageSize: pageSize)
+            drawWrappedReplacement(element, in: unionRect, pageSize: pageSize, context: context)
         case .addedText:
             if element.sourceID != nil {
                 drawCalloutBackground(element, in: rect, context: context)
             }
-            drawText(element, in: rect, context: context)
+            drawText(element, in: rect, pageSize: pageSize, context: context)
         case .image:
             if let data = element.imageData, let image = UIImage(data: data) {
                 image.draw(in: rect)
@@ -385,55 +386,71 @@ final class DocumentEditorService {
         return groups.first { $0.contains { $0.id == element.id } } ?? [element]
     }
 
-    private func drawWrappedReplacement(_ element: EditorElement, in rect: CGRect, pageSize: CGSize) {
+    private func drawWrappedReplacement(_ element: EditorElement, in rect: CGRect, pageSize: CGSize, context: CGContext) {
         guard !element.text.isEmpty else { return }
         let size = max(6, element.fontSize * pageSize.height)
         let font = editorUIFont(name: element.fontName, size: size, bold: element.isBold, italic: element.isItalic)
-        let style = NSMutableParagraphStyle()
-        style.alignment = .left
-        style.lineBreakMode = .byWordWrapping
-        var attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: UIColor(editorHex: element.colorHex),
-            .paragraphStyle: style
-        ]
-        if element.isUnderline {
-            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-        }
-        let measured = (element.text as NSString).boundingRect(
-            with: CGSize(width: max(rect.width, 8), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attributes,
-            context: nil
+        drawWrappedText(
+            element.text,
+            in: rect,
+            font: font,
+            color: UIColor(editorHex: element.colorHex),
+            alignment: .left,
+            underline: element.isUnderline,
+            context: context
         )
-        let drawRect = CGRect(
-            x: rect.minX,
-            y: rect.minY,
-            width: max(rect.width, 8),
-            height: max(rect.height, ceil(measured.height) + 2)
-        )
-        (element.text as NSString).draw(in: drawRect, withAttributes: attributes)
     }
 
-    private func drawText(_ element: EditorElement, in rect: CGRect, context: CGContext) {
+    private func drawText(_ element: EditorElement, in rect: CGRect, pageSize: CGSize, context: CGContext) {
         guard !element.text.isEmpty else { return }
-        let size = max(8, element.fontSize * rect.height / max(element.rect.height, 0.001))
-        let textRect = rect.insetBy(dx: 1, dy: 0)
+        let size = max(8, element.fontSize * pageSize.height)
         let font = editorUIFont(name: element.fontName, size: size, bold: element.isBold, italic: element.isItalic)
-        let color = UIColor(editorHex: element.colorHex)
+        let alignment: NSTextAlignment = element.alignment == 1 ? .center : element.alignment == 2 ? .right : .left
+        drawWrappedText(
+            element.text,
+            in: rect.insetBy(dx: 2, dy: 1),
+            font: font,
+            color: UIColor(editorHex: element.colorHex),
+            alignment: alignment,
+            underline: element.isUnderline,
+            context: context
+        )
+    }
+
+    /// Draws wrapped text into the page image. Saving runs off the main thread, where UIKit text drawing is skipped.
+    private func drawWrappedText(
+        _ text: String,
+        in rect: CGRect,
+        font: UIFont,
+        color: UIColor,
+        alignment: NSTextAlignment,
+        underline: Bool,
+        context: CGContext
+    ) {
+        guard rect.width > 2, rect.height > 2 else { return }
         let style = NSMutableParagraphStyle()
-        style.alignment = element.alignment == 1 ? .center : element.alignment == 2 ? .right : .left
+        style.alignment = alignment
+        style.lineBreakMode = .byWordWrapping
         var attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color,
             .paragraphStyle: style
         ]
-        if element.isUnderline {
+        if underline {
             attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
         }
-        let lineHeight = font.lineHeight
-        let origin = CGPoint(x: textRect.minX, y: rect.midY - lineHeight / 2)
-        (element.text as NSString).draw(at: origin, withAttributes: attributes)
+        let attributed = NSAttributedString(string: text, attributes: attributes)
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        context.saveGState()
+        context.textMatrix = .identity
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        let local = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
+        context.clip(to: local)
+        let path = CGPath(rect: local, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attributed.length), path, nil)
+        CTFrameDraw(frame, context)
+        context.restoreGState()
     }
 
     private func drawShape(_ element: EditorElement, in rect: CGRect, pageSize: CGSize, context: CGContext) {
@@ -481,12 +498,15 @@ final class DocumentEditorService {
         context.stroke(rect.insetBy(dx: 0.5, dy: 0.5))
         let label = element.text.isEmpty ? element.url : element.text
         let font = UIFont.systemFont(ofSize: max(9, rect.height * 0.45), weight: .medium)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: UIColor.systemBlue,
-            .underlineStyle: NSUnderlineStyle.single.rawValue
-        ]
-        (label as NSString).draw(in: rect.insetBy(dx: 6, dy: 4), withAttributes: attributes)
+        drawWrappedText(
+            label,
+            in: rect.insetBy(dx: 6, dy: 4),
+            font: font,
+            color: .systemBlue,
+            alignment: .left,
+            underline: true,
+            context: context
+        )
     }
 
     private func drawInk(_ element: EditorElement, in context: CGContext, pageSize: CGSize) {

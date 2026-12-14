@@ -8,7 +8,7 @@ final class BrandingStore: ObservableObject {
     static let shared = BrandingStore()
     static let productID = "com.docutranslate.ios.remove_branding"
 
-    nonisolated static let freeDocumentLimit = 3
+    nonisolated static let freeDocumentLimit = 1
 
     @Published private(set) var priceText = "$0.99"
     @Published private(set) var isLoading = false
@@ -30,7 +30,7 @@ final class BrandingStore: ObservableObject {
         removedIDs().contains(id.uuidString)
     }
 
-    /// Records an edited, signed, or stamped document. The first three stay free of the watermark.
+    /// Records a processed document. The first one stays free of the watermark.
     nonisolated static func recordCompletedDocument(_ id: UUID) {
         var ids = completedIDs()
         let key = id.uuidString
@@ -42,21 +42,20 @@ final class BrandingStore: ObservableObject {
         }
     }
 
-    /// Keeps the oldest edited, signed, or stamped documents as the three free files.
+    /// Adds saved documents that were never counted, oldest first, so only the first stays free.
     nonisolated static func seedCompletedDocumentsIfNeeded(_ documents: [TranslatedDocument]) {
-        guard UserDefaults.standard.object(forKey: completedKey) == nil else { return }
-        var seen = Set<String>()
-        var ids: [String] = []
-        let acted = documents
-            .filter { $0.wasEdited == true || $0.wasSigned == true }
+        var ids = completedIDs()
+        let known = Set(ids)
+        let missing = documents
             .sorted { $0.createdAt < $1.createdAt }
-        for document in acted {
-            let key = document.id.uuidString
-            if seen.insert(key).inserted {
-                ids.append(key)
-            }
-        }
+            .map(\.id.uuidString)
+            .filter { !known.contains($0) }
+        guard !missing.isEmpty else { return }
+        ids.append(contentsOf: missing)
         UserDefaults.standard.set(ids, forKey: completedKey)
+        Task { @MainActor in
+            shared.watermarkRevision += 1
+        }
     }
 
     nonisolated static func showsWatermarkWhileEditing(_ id: UUID) -> Bool {
@@ -85,8 +84,6 @@ final class BrandingStore: ObservableObject {
 
     nonisolated static func showsPaywallWatermark(for document: TranslatedDocument) -> Bool {
         if document.brandingRemoved == true || hasRemovedTag(for: document.id) { return false }
-        let acted = document.wasEdited == true || document.wasSigned == true
-        guard acted else { return false }
         return showsWatermarkWhileEditing(document.id)
     }
 
@@ -468,7 +465,7 @@ struct RemoveBrandingBanner: View {
                 Text("Pay-per-document watermark")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("After three edited, signed, or stamped documents, the next one shows “Prepared by DocuTranslate” across the page. Pay \(store.priceText) to remove it from this document only.")
+            Text("The first document stays clean. From the second one, “Processed by DocuTranslate” stays at the bottom until you pay \(store.priceText) to remove it from that document.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -523,33 +520,61 @@ struct PaywallWatermarkBadge: View {
     var canvasSize: CGSize
     var onClose: () -> Void
 
-    private var layout: DocumentWatermarkLayout {
-        DocumentBranding.layout(for: canvasSize)
+    var body: some View {
+        DiagonalGlassWatermark(onRemove: onClose)
+            .frame(width: canvasSize.width, height: canvasSize.height)
     }
+}
+
+struct DiagonalGlassWatermark: View {
+    var onRemove: (() -> Void)? = nil
 
     var body: some View {
-        ZStack {
-            Text(DocumentBranding.tag)
-                .font(.system(size: layout.fontSize, weight: .semibold))
-                .foregroundStyle(Color.black.opacity(0.2))
-                .shadow(color: .white.opacity(0.85), radius: 0, x: 0, y: 1)
-                .lineLimit(1)
-                .fixedSize()
-                .rotationEffect(.degrees(DocumentBranding.angleDegrees))
-                .position(x: canvasSize.width / 2, y: canvasSize.height / 2)
-                .allowsHitTesting(false)
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.red)
-                    .font(.system(size: max(20, layout.close.width * 0.72)))
-                    .frame(width: layout.close.width, height: layout.close.height)
-                    .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+        ZStack(alignment: .topTrailing) {
+            Canvas { context, size in
+                let fontSize = max(16, min(size.width, size.height) * 0.052)
+                let sample = DocumentBranding.tag
+                let textWidth = CGFloat(sample.count) * fontSize * 0.52
+                let stepX = textWidth + fontSize * 1.3
+                let stepY = fontSize * 3.4
+                let span = hypot(size.width, size.height)
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                context.rotate(by: .degrees(DocumentBranding.angleDegrees))
+                let frost = Text(sample)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.55))
+                let tint = Text(sample)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(Color.black.opacity(0.18))
+                var row = 0
+                var y = -span
+                while y < span {
+                    var x = -span
+                    let shift = row.isMultiple(of: 2) ? 0 : stepX / 2
+                    while x < span {
+                        let point = CGPoint(x: x + shift + textWidth / 2, y: y)
+                        context.draw(frost, at: point, anchor: .center)
+                        context.draw(tint, at: point, anchor: .center)
+                        x += stepX
+                    }
+                    y += stepY
+                    row += 1
+                }
             }
-            .buttonStyle(.plain)
-            .position(x: layout.close.midX, y: layout.close.midY)
-            .accessibilityLabel("Remove watermark")
+            .allowsHitTesting(false)
+
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.red)
+                        .font(.title3)
+                        .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+                }
+                .buttonStyle(.plain)
+                .padding(12)
+                .accessibilityLabel("Remove watermark")
+            }
         }
-        .frame(width: canvasSize.width, height: canvasSize.height)
     }
 }

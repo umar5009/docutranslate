@@ -13,6 +13,7 @@ struct HistoryView: View {
     @State private var isPreparingShare = false
     @State private var shareError: String?
     @State private var pendingShare: PendingProtectedShare?
+    @State private var shareFormatRequest: ShareFormatRequest?
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
     @State private var showNewFolder = false
@@ -209,7 +210,15 @@ struct HistoryView: View {
                 }
             }
             .overlay {
-                if isPreparingShare {
+                if let request = shareFormatRequest {
+                    ShareFormatMenu(locksPDF: request.password != nil) { kind in
+                        let chosen = request
+                        shareFormatRequest = nil
+                        Task { await exportShare(chosen, kind: kind) }
+                    } onClose: {
+                        shareFormatRequest = nil
+                    }
+                } else if isPreparingShare {
                     ExportingOverlay(message: "Preparing…")
                 }
             }
@@ -323,31 +332,28 @@ struct HistoryView: View {
     }
 
     private func shareUnlocked(_ document: TranslatedDocument, images: [UIImage]) async {
-        isPreparingShare = true
-        defer { isPreparingShare = false }
-        do {
-            let url = try await ExportService.shared.makeShareFile(
-                document: document,
-                images: images
-            )
-            shareItems = [url]
-            showShareSheet = true
-        } catch {
-            shareError = error.localizedDescription
-        }
+        shareFormatRequest = ShareFormatRequest(document: document, images: images, password: nil)
     }
 
     private func finishProtectedShare(_ share: PendingProtectedShare) async {
         pendingShare = nil
+        shareFormatRequest = ShareFormatRequest(
+            document: share.document,
+            images: share.images,
+            password: share.code
+        )
+    }
+
+    private func exportShare(_ request: ShareFormatRequest, kind: ShareFileKind) async {
         isPreparingShare = true
         defer { isPreparingShare = false }
         do {
-            let url = try await ExportService.shared.makeShareFile(
-                document: share.document,
-                images: share.images,
-                password: share.code
+            shareItems = try await ExportService.shared.makeShareFiles(
+                document: request.document,
+                images: request.images,
+                kind: kind,
+                password: kind == .pdf ? request.password : nil
             )
-            shareItems = [url]
             showShareSheet = true
         } catch {
             shareError = error.localizedDescription
@@ -932,34 +938,17 @@ struct HistoryRow: View {
                             .font(.system(size: 9))
                             .foregroundColor(.secondary)
                         Text(document.targetLanguage.flag)
-                        Text(document.targetLanguage.name)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        Text(document.documentType.rawValue)
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(Color(hex: document.documentType.color))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color(hex: document.documentType.color).opacity(0.1))
-                            .cornerRadius(6)
+                        Spacer(minLength: 8)
+                        historyBadge(
+                            document.documentType.rawValue,
+                            foreground: Color(hex: document.documentType.color),
+                            background: Color(hex: document.documentType.color).opacity(0.1)
+                        )
                         if document.wasSigned == true {
-                            Text("Signed")
-                                .font(.caption2.weight(.medium))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.blue)
-                                .cornerRadius(6)
+                            historyBadge("Signed", foreground: .white, background: .blue)
                         }
                         if document.wasEdited == true {
-                            Text("Edited")
-                                .font(.caption2.weight(.medium))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(hex: "#FF375F"))
-                                .cornerRadius(6)
+                            historyBadge("Edited", foreground: .white, background: Color(hex: "#FF375F"))
                         }
                     }
 
@@ -996,6 +985,18 @@ struct HistoryRow: View {
         }
         .buttonStyle(.plain)
     }
+
+    private func historyBadge(_ title: String, foreground: Color, background: Color) -> some View {
+        Text(title)
+            .font(.caption2.weight(.medium))
+            .foregroundColor(foreground)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(background)
+            .cornerRadius(6)
+    }
 }
 
 // MARK: - Document Viewer
@@ -1007,6 +1008,7 @@ struct HistoryDocumentViewer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var liveDocument: TranslatedDocument
     @State private var liveImages: [UIImage]
+    @ObservedObject private var branding = BrandingStore.shared
     @State private var pageIndex = 0
     @State private var showShareSheet = false
     @State private var shareItems: [Any] = []
@@ -1020,6 +1022,7 @@ struct HistoryDocumentViewer: View {
     @State private var showRemoveStampConfirm = false
     @State private var showPaywall = false
     @State private var pendingShare: PendingProtectedShare?
+    @State private var shareFormatRequest: ShareFormatRequest?
     @State private var caution: PendingDocumentCaution?
     @State private var readingDocument = false
     @State private var unlocking = false
@@ -1052,7 +1055,7 @@ struct HistoryDocumentViewer: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if liveDocument.showsBrandingTag {
+                if showsProcessedBadge {
                     RemoveBrandingBanner(document: $liveDocument, compact: true) { updated in
                         appState.addDocument(updated, images: liveImages, signed: updated.wasSigned == true)
                     }
@@ -1163,7 +1166,15 @@ struct HistoryDocumentViewer: View {
                 Text("This restores the document to how it looked before the last signature or stamp.")
             }
             .overlay {
-                if isPreparingShare {
+                if let request = shareFormatRequest {
+                    ShareFormatMenu(locksPDF: request.password != nil) { kind in
+                        let chosen = request
+                        shareFormatRequest = nil
+                        Task { await exportShare(chosen, kind: kind) }
+                    } onClose: {
+                        shareFormatRequest = nil
+                    }
+                } else if isPreparingShare {
                     ExportingOverlay(message: "Preparing…")
                 }
             }
@@ -1399,35 +1410,37 @@ struct HistoryDocumentViewer: View {
     }
 
     private func shareUnlocked(_ document: TranslatedDocument, images: [UIImage]) async {
+        shareFormatRequest = ShareFormatRequest(document: document, images: images, password: nil)
+    }
+
+    private func finishProtectedShare(_ share: PendingProtectedShare) async {
+        pendingShare = nil
+        shareFormatRequest = ShareFormatRequest(
+            document: share.document,
+            images: share.images,
+            password: share.code
+        )
+    }
+
+    private func exportShare(_ request: ShareFormatRequest, kind: ShareFileKind) async {
         isPreparingShare = true
         defer { isPreparingShare = false }
         do {
-            let url = try await ExportService.shared.makeShareFile(
-                document: document,
-                images: images
+            shareItems = try await ExportService.shared.makeShareFiles(
+                document: request.document,
+                images: request.images,
+                kind: kind,
+                password: kind == .pdf ? request.password : nil
             )
-            shareItems = [url]
             showShareSheet = true
         } catch {
             shareError = error.localizedDescription
         }
     }
 
-    private func finishProtectedShare(_ share: PendingProtectedShare) async {
-        pendingShare = nil
-        isPreparingShare = true
-        defer { isPreparingShare = false }
-        do {
-            let url = try await ExportService.shared.makeShareFile(
-                document: share.document,
-                images: share.images,
-                password: share.code
-            )
-            shareItems = [url]
-            showShareSheet = true
-        } catch {
-            shareError = error.localizedDescription
-        }
+    private var showsProcessedBadge: Bool {
+        _ = branding.watermarkRevision
+        return liveDocument.showsBrandingTag
     }
 
     private var pagePreview: some View {
@@ -1435,13 +1448,17 @@ struct HistoryDocumentViewer: View {
             DocumentPageScroller(
                 pages: pages,
                 page: $pageIndex,
-                showsPaywallWatermark: liveDocument.showsBrandingTag,
-                onPaywall: {
-                    AppAnalytics.tap("watermark_paywall", ["source": "history"])
-                    showPaywall = true
-                }
+                showsPaywallWatermark: false
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if showsProcessedBadge {
+                    DiagonalGlassWatermark {
+                        AppAnalytics.tap("watermark_paywall", ["source": "history"])
+                        showPaywall = true
+                    }
+                }
+            }
 
             HStack {
                 Text(liveDocument.formattedDate)
@@ -1514,6 +1531,7 @@ struct ZoomablePageImage: View {
 struct DocumentPageScroller: UIViewRepresentable {
     let pages: [UIImage]
     @Binding var page: Int
+    var revision: Int = 0
     var showsPaywallWatermark = false
     var onPaywall: (() -> Void)? = nil
 
@@ -1524,13 +1542,13 @@ struct DocumentPageScroller: UIViewRepresentable {
             context.coordinator.page.wrappedValue = newPage
         }
         view.onPaywall = onPaywall
-        view.setPages(pages, showsWatermark: showsPaywallWatermark)
+        view.setPages(pages, showsWatermark: showsPaywallWatermark, revision: revision)
         return view
     }
 
     func updateUIView(_ view: DocumentPagingView, context: Context) {
         view.onPaywall = onPaywall
-        view.setPages(pages, showsWatermark: showsPaywallWatermark)
+        view.setPages(pages, showsWatermark: showsPaywallWatermark, revision: revision)
         if !view.isTracking && !view.isDecelerating {
             view.go(to: page)
         }
@@ -1733,12 +1751,16 @@ final class DocumentPagingView: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func setPages(_ images: [UIImage], showsWatermark: Bool) {
+    private var contentRevision = 0
+
+    func setPages(_ images: [UIImage], showsWatermark: Bool, revision: Int = 0) {
         let sameImages = images.count == pageImages.count && zip(images, pageImages).allSatisfy { left, right in
             if let a = left.cgImage, let b = right.cgImage { return a === b }
             return left.size == right.size
         }
-        guard !sameImages || showsWatermark != self.showsWatermark else { return }
+        let revisionChanged = revision != contentRevision
+        guard revisionChanged || !sameImages || showsWatermark != self.showsWatermark else { return }
+        contentRevision = revision
         pageImages = images
         self.showsWatermark = showsWatermark
         pageViews.forEach { $0.removeFromSuperview() }

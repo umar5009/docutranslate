@@ -186,9 +186,7 @@ final class HistoryStore: ObservableObject {
         }
         documents.removeAll { $0.id == stored.id }
         documents.insert(stored, at: 0)
-        if stored.wasEdited == true || stored.wasSigned == true {
-            BrandingStore.recordCompletedDocument(stored.id)
-        }
+        BrandingStore.recordCompletedDocument(stored.id)
         if documents.count > 50 {
             let extra = documents.suffix(from: 50)
             extra.forEach { deletePageFiles(for: $0, keepUnsigned: false) }

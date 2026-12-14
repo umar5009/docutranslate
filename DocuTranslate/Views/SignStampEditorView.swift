@@ -37,6 +37,7 @@ struct SignStampEditorView: View {
     @State private var showStampImport = false
     @State private var showStampDraw = false
     @State private var showStampChat = false
+    @State private var showSignTools = false
     @State private var selectedOverlay: OverlayKind?
 
     private let service = SignStampService.shared
@@ -58,15 +59,30 @@ struct SignStampEditorView: View {
 
     var body: some View {
         NavigationStack {
-            GeometryReader { geo in
-                VStack(spacing: 0) {
-                    documentPreview
-                        .frame(height: max(160, min(geo.size.height * 0.4, 360)))
+            documentPreview
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 8) {
                     if pages.count > 1 {
                         pageNavigator
                     }
-                    controlPanel
+                    Button {
+                        AppAnalytics.tap("sign_tools")
+                        showSignTools = true
+                    } label: {
+                        Label("Signature, date, and stamp", systemImage: "chevron.up")
+                            .font(.headline)
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Color.purple)
+                            .cornerRadius(14)
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+                .background(.ultraThinMaterial)
             }
             .navigationTitle("Sign & Stamp")
             .navigationBarTitleDisplayMode(.inline)
@@ -127,6 +143,20 @@ struct SignStampEditorView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showSignTools) {
+                NavigationStack {
+                    controlPanel
+                        .navigationTitle("Place on the page")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showSignTools = false }
+                            }
+                        }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            }
             .sheet(isPresented: $showStampChat) {
                 StampChatView { image in
                     if let image {
@@ -142,42 +172,112 @@ struct SignStampEditorView: View {
 
     // MARK: - Preview
 
-    private var documentPreview: some View {
-        GeometryReader { _ in
-            ZStack {
-                Color(.systemGroupedBackground).ignoresSafeArea()
-
-                Image(uiImage: pageImage)
-                    .resizable()
-                    .scaledToFit()
-                    .id(currentPage)
-                    .documentMagnifier(image: pageImage)
-                    .background(
-                        GeometryReader { imgGeo in
-                            Color.clear.onAppear { previewSize = imgGeo.size }
-                                .onChange(of: imgGeo.size) { previewSize = $0 }
-                        }
-                    )
-                    .overlay {
-                        if previewSize != .zero {
-                            overlayLayer(in: previewSize)
-                                .coordinateSpace(name: "stampCanvas")
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if pages.count > 1 {
-                            Text("Page \(currentPage + 1) of \(pages.count)")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(8)
-                        }
-                    }
+    private var placementFocus: CGPoint {
+        switch selectedOverlay {
+        case .signature:
+            return CGPoint(x: signaturePlacement.centerX, y: signaturePlacement.centerY)
+        case .stamp:
+            return CGPoint(x: stampPlacement.centerX, y: stampPlacement.centerY)
+        case .date:
+            return CGPoint(x: datePlacement.centerX, y: datePlacement.centerY)
+        case .signatureLine:
+            return CGPoint(x: signatureLinePlacement.centerX, y: signatureLinePlacement.centerY)
+        case nil:
+            let points = [
+                includeSignature ? CGPoint(x: signaturePlacement.centerX, y: signaturePlacement.centerY) : nil,
+                includeStamp ? CGPoint(x: stampPlacement.centerX, y: stampPlacement.centerY) : nil,
+                includeDate ? CGPoint(x: datePlacement.centerX, y: datePlacement.centerY) : nil,
+                includeSignatureLine ? CGPoint(x: signatureLinePlacement.centerX, y: signatureLinePlacement.centerY) : nil
+            ].compactMap { $0 }
+            guard let lowest = points.max(by: { $0.y < $1.y }) else {
+                return CGPoint(x: 0.5, y: 0.84)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            return lowest
         }
-        .frame(maxHeight: .infinity)
+    }
+
+    private var documentPreview: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let aspect = pageImage.size.height / max(pageImage.size.width, 1)
+            let height = max(width * aspect, 1)
+            let pageSize = CGSize(width: width, height: height)
+            let focus = placementFocus
+            let lead = min(max(height * focus.y - 24, 0), height)
+            ScrollViewReader { proxy in
+                ScrollView([.vertical, .horizontal]) {
+                    VStack(spacing: 0) {
+                        ZStack(alignment: .top) {
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: lead)
+                                Color.clear
+                                    .frame(width: width, height: 48)
+                                    .id("placement-focus")
+                                Color.clear.frame(height: max(height - lead - 48, 0))
+                            }
+                            .frame(width: width, height: height, alignment: .top)
+                            .allowsHitTesting(false)
+
+                            Image(uiImage: pageImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: width, height: height)
+                                .clipped()
+                                .id(currentPage)
+                            overlayLayer(in: pageSize)
+                        }
+                        .frame(width: width, height: height)
+                        .coordinateSpace(name: "stampCanvas")
+                        .overlay(alignment: .topTrailing) {
+                            if pages.count > 1 {
+                                Text("Page \(currentPage + 1) of \(pages.count)")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .padding(8)
+                            }
+                        }
+
+                        Color.clear.frame(height: geo.size.height * 0.62)
+                    }
+                }
+                .background(Color(.systemGroupedBackground))
+                .onAppear {
+                    previewSize = pageSize
+                    focusPlacement(proxy, aboveSheet: false)
+                }
+                .onChange(of: height) { _, _ in previewSize = pageSize }
+                .onChange(of: showSignTools) { _, open in
+                    focusPlacement(proxy, aboveSheet: open)
+                }
+                .onChange(of: selectedOverlay) { _, _ in
+                    focusPlacement(proxy, aboveSheet: showSignTools)
+                }
+                .onChange(of: includeSignature) { _, _ in
+                    focusPlacement(proxy, aboveSheet: showSignTools)
+                }
+                .onChange(of: includeStamp) { _, _ in
+                    focusPlacement(proxy, aboveSheet: showSignTools)
+                }
+                .onChange(of: includeDate) { _, _ in
+                    focusPlacement(proxy, aboveSheet: showSignTools)
+                }
+                .onChange(of: currentPage) { _, _ in
+                    focusPlacement(proxy, aboveSheet: showSignTools)
+                }
+            }
+        }
+    }
+
+    private func focusPlacement(_ proxy: ScrollViewProxy, aboveSheet: Bool) {
+        let anchor = UnitPoint(x: 0.5, y: aboveSheet ? 0.14 : 0.36)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: aboveSheet ? 280_000_000 : 120_000_000)
+            withAnimation(.easeInOut(duration: 0.35)) {
+                proxy.scrollTo("placement-focus", anchor: anchor)
+            }
+        }
     }
 
     private var pageNavigator: some View {
@@ -383,12 +483,13 @@ struct SignStampEditorView: View {
                 .font(.system(size: 28))
                 .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
                 .position(x: hx, y: hy)
-                .gesture(
+                .highPriorityGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named("stampCanvas"))
                         .onChanged { value in
                             let dx = value.location.x - cx
                             let dy = value.location.y - cy
-                            placement.wrappedValue.rotation = atan2(dy, dx) * 180 / .pi - 90
+                            guard dx.isFinite, dy.isFinite, hypot(dx, dy) > 1 else { return }
+                            placement.wrappedValue.rotation = finiteDegrees(atan2(dy, dx) * 180 / .pi - 90)
                         }
                 )
         }
@@ -990,7 +1091,7 @@ struct SignStampEditorView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.secondary)
                 Spacer()
-                Text("\(Int(currentRotation.rounded()))°")
+                Text("\(rotationDegreesLabel)°")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundColor(.blue)
             }
@@ -1042,22 +1143,31 @@ struct SignStampEditorView: View {
     }
 
     private var currentRotation: Double {
-        selectedPlacement()?.wrappedValue.rotation ?? 0
+        finiteDegrees(selectedPlacement()?.wrappedValue.rotation ?? 0)
+    }
+
+    private var rotationDegreesLabel: Int {
+        Int(currentRotation.rounded())
     }
 
     private var rotationSliderBinding: Binding<Double> {
         Binding(
             get: { currentRotation },
-            set: { selectedPlacement()?.wrappedValue.rotation = $0 }
+            set: { selectedPlacement()?.wrappedValue.rotation = finiteDegrees($0) }
         )
+    }
+
+    private func finiteDegrees(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        var next = value.truncatingRemainder(dividingBy: 360)
+        if next > 180 { next -= 360 }
+        if next < -180 { next += 360 }
+        return next
     }
 
     private func nudgeRotation(_ degrees: Double) {
         guard let binding = selectedPlacement() else { return }
-        var next = binding.wrappedValue.rotation + degrees
-        while next > 180 { next -= 360 }
-        while next < -180 { next += 360 }
-        binding.wrappedValue.rotation = next
+        binding.wrappedValue.rotation = finiteDegrees(binding.wrappedValue.rotation + degrees)
     }
 
     // MARK: - Actions
@@ -1223,7 +1333,7 @@ private struct DraggableOverlay: View {
                 AppAnalytics.tap("sign_select_overlay")
                 onSelect()
             }
-            .gesture(
+            .highPriorityGesture(
                 DragGesture()
                     .onChanged { value in
                         onSelect()
@@ -1249,9 +1359,16 @@ private struct DraggableOverlay: View {
                 RotationGesture()
                     .onChanged { angle in
                         onSelect()
-                        if baseRotation == nil { baseRotation = placement.rotation }
+                        let degrees = angle.degrees
+                        guard degrees.isFinite else { return }
+                        if baseRotation == nil { baseRotation = placement.rotation.isFinite ? placement.rotation : 0 }
                         if let baseRotation {
-                            placement.rotation = baseRotation + angle.degrees
+                            var next = baseRotation + degrees
+                            guard next.isFinite else { return }
+                            next = next.truncatingRemainder(dividingBy: 360)
+                            if next > 180 { next -= 360 }
+                            if next < -180 { next += 360 }
+                            placement.rotation = next
                         }
                     }
                     .onEnded { _ in baseRotation = nil }
