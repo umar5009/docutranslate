@@ -1,19 +1,21 @@
 import Foundation
 import StoreKit
 import SwiftUI
+import UIKit
 
 @MainActor
 final class BrandingStore: ObservableObject {
     static let shared = BrandingStore()
     static let productID = "com.docutranslate.ios.remove_branding"
 
-    nonisolated static let freeDocumentLimit = 3
+    nonisolated static let freeDocumentLimit = 1
 
     @Published private(set) var priceText = "$0.99"
     @Published private(set) var isLoading = false
     @Published private(set) var watermarkRevision = 0
 
     private let removedKey = "brandingRemovedDocumentIDs"
+    private let pendingRemovalKey = "brandingPendingRemovalDocumentID"
     nonisolated private static let completedKey = "editedSignedStampedDocumentIDs"
     private var product: Product?
     private var updatesTask: Task<Void, Never>?
@@ -21,13 +23,14 @@ final class BrandingStore: ObservableObject {
     private init() {
         updatesTask = Task { await listenForTransactions() }
         Task { await loadProduct() }
+        Task { await finishUnfinishedPurchases() }
     }
 
     nonisolated static func hasRemovedTag(for id: UUID) -> Bool {
         removedIDs().contains(id.uuidString)
     }
 
-    /// Records an edited, signed, or stamped document. The first three stay free of the watermark.
+    /// Records a processed document. The first one stays free of the watermark.
     nonisolated static func recordCompletedDocument(_ id: UUID) {
         var ids = completedIDs()
         let key = id.uuidString
@@ -39,21 +42,20 @@ final class BrandingStore: ObservableObject {
         }
     }
 
-    /// Keeps the oldest edited, signed, or stamped documents as the three free files.
+    /// Adds saved documents that were never counted, oldest first, so only the first stays free.
     nonisolated static func seedCompletedDocumentsIfNeeded(_ documents: [TranslatedDocument]) {
-        guard UserDefaults.standard.object(forKey: completedKey) == nil else { return }
-        var seen = Set<String>()
-        var ids: [String] = []
-        let acted = documents
-            .filter { $0.wasEdited == true || $0.wasSigned == true }
+        var ids = completedIDs()
+        let known = Set(ids)
+        let missing = documents
             .sorted { $0.createdAt < $1.createdAt }
-        for document in acted {
-            let key = document.id.uuidString
-            if seen.insert(key).inserted {
-                ids.append(key)
-            }
-        }
+            .map(\.id.uuidString)
+            .filter { !known.contains($0) }
+        guard !missing.isEmpty else { return }
+        ids.append(contentsOf: missing)
         UserDefaults.standard.set(ids, forKey: completedKey)
+        Task { @MainActor in
+            shared.watermarkRevision += 1
+        }
     }
 
     nonisolated static func showsWatermarkWhileEditing(_ id: UUID) -> Bool {
@@ -65,10 +67,23 @@ final class BrandingStore: ObservableObject {
         return ids.count >= freeDocumentLimit
     }
 
+    nonisolated static func documentForShare(id: UUID, fileName: String, text: String, marked: Bool) -> TranslatedDocument {
+        let english = Language.english
+        return TranslatedDocument(
+            id: id,
+            fileName: fileName,
+            originalLanguage: english,
+            targetLanguage: english,
+            documentType: .pdf,
+            translatedText: text,
+            originalText: text,
+            wasSigned: marked ? true : nil,
+            brandingRemoved: hasRemovedTag(for: id)
+        )
+    }
+
     nonisolated static func showsPaywallWatermark(for document: TranslatedDocument) -> Bool {
         if document.brandingRemoved == true || hasRemovedTag(for: document.id) { return false }
-        let acted = document.wasEdited == true || document.wasSigned == true
-        guard acted else { return false }
         return showsWatermarkWhileEditing(document.id)
     }
 
@@ -86,14 +101,9 @@ final class BrandingStore: ObservableObject {
     }
 
     func loadProduct() async {
-        do {
-            let products = try await Product.products(for: [Self.productID])
-            if let match = products.first {
-                product = match
-                priceText = match.displayPrice
-            }
-        } catch {
-            priceText = "$0.99"
+        if let match = await StorePurchase.loadProduct(id: Self.productID) {
+            product = match
+            priceText = match.displayPrice
         }
     }
 
@@ -110,26 +120,48 @@ final class BrandingStore: ObservableObject {
         }
         guard let product else {
             logPay("pay_product_unavailable", source: source)
+            AppAnalytics.paywall("unavailable", product: Self.productID, source: source, price: priceText, reason: "product_unavailable")
             throw BrandingPurchaseError.productUnavailable
         }
 
+        UserDefaults.standard.set(documentID.uuidString, forKey: pendingRemovalKey)
         logPay("pay_purchase_started", source: source)
-        let result = try await product.purchase()
+        AppAnalytics.paywall("started", product: Self.productID, source: source, price: priceText)
+        let result: Product.PurchaseResult
+        do {
+            result = try await StorePurchase.buy(product)
+        } catch {
+            if StorePurchase.isCancellation(error) {
+                UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
+                logPay("pay_purchase_discarded", source: source)
+                AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
+                throw BrandingPurchaseError.cancelled
+            }
+            logPay("pay_purchase_failed", source: source, extra: ["reason": "storekit"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "storekit")
+            throw error
+        }
         switch result {
         case .success(let verification):
             let transaction = try checkVerified(verification, source: source)
             markRemoved(documentID)
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
             await transaction.finish()
             logPay("branding_removed", source: source)
             logPay("pay_purchase_success", source: source)
+            AppAnalytics.paywall("success", product: Self.productID, source: source, price: priceText)
         case .userCancelled:
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
             logPay("pay_purchase_discarded", source: source)
+            AppAnalytics.paywall("cancelled", product: Self.productID, source: source, price: priceText, reason: "user_cancelled")
             throw BrandingPurchaseError.cancelled
         case .pending:
             logPay("pay_purchase_pending", source: source)
+            AppAnalytics.paywall("pending", product: Self.productID, source: source, price: priceText, reason: "pending")
             throw BrandingPurchaseError.pending
         @unknown default:
             logPay("pay_purchase_failed", source: source, extra: ["reason": "unknown"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "unknown")
             throw BrandingPurchaseError.failed
         }
     }
@@ -152,13 +184,14 @@ final class BrandingStore: ObservableObject {
         var ids = Self.removedIDs()
         ids.insert(id.uuidString)
         UserDefaults.standard.set(Array(ids), forKey: removedKey)
-        objectWillChange.send()
+        watermarkRevision += 1
     }
 
     private func checkVerified<T>(_ result: VerificationResult<T>, source: String = "unknown") throws -> T {
         switch result {
         case .unverified:
             logPay("pay_purchase_failed", source: source, extra: ["reason": "unverified"])
+            AppAnalytics.paywall("failed", product: Self.productID, source: source, price: priceText, reason: "unverified")
             throw BrandingPurchaseError.failed
         case .verified(let value):
             return value
@@ -167,10 +200,59 @@ final class BrandingStore: ObservableObject {
 
     private func listenForTransactions() async {
         for await result in Transaction.updates {
-            if let transaction = try? checkVerified(result) {
-                await transaction.finish()
+            await deliver(result)
+        }
+    }
+
+    private func finishUnfinishedPurchases() async {
+        for await result in Transaction.unfinished {
+            await deliver(result)
+        }
+    }
+
+    private func deliver(_ result: VerificationResult<StoreKit.Transaction>) async {
+        guard case .verified(let transaction) = result else { return }
+        guard transaction.productID == Self.productID else { return }
+        if let raw = UserDefaults.standard.string(forKey: pendingRemovalKey),
+           let id = UUID(uuidString: raw) {
+            markRemoved(id)
+            UserDefaults.standard.removeObject(forKey: pendingRemovalKey)
+        }
+        await transaction.finish()
+    }
+}
+
+enum StorePurchase {
+    @MainActor
+    static func loadProduct(id: String) async -> Product? {
+        for attempt in 0..<3 {
+            if let product = try? await Product.products(for: [id]).first {
+                return product
+            }
+            if attempt < 2 {
+                try? await Task.sleep(nanoseconds: UInt64(400_000_000 * (attempt + 1)))
             }
         }
+        return nil
+    }
+
+    @MainActor
+    static func buy(_ product: Product) async throws -> Product.PurchaseResult {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        if let scene {
+            return try await product.purchase(confirmIn: scene)
+        }
+        return try await product.purchase()
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let storeError = error as? StoreKitError, case .userCancelled = storeError { return true }
+        let nsError = error as NSError
+        return nsError.domain == "SKErrorDomain" && nsError.code == 2
     }
 }
 
@@ -292,6 +374,7 @@ struct RemoveTagPaymentSheet: View {
                 "price": store.priceText,
                 "source": "sheet"
             ])
+            AppAnalytics.paywall("shown", product: BrandingStore.productID, source: "sheet", price: store.priceText)
         }
     }
 
@@ -382,7 +465,7 @@ struct RemoveBrandingBanner: View {
                 Text("Pay-per-document watermark")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("After three edited, signed, or stamped documents, the next one shows “Prepared by DocuTranslate” across the page. Pay \(store.priceText) to remove it from this document only.")
+            Text("The first document stays clean. From the second one, “Processed by DocuTranslate” stays at the bottom until you pay \(store.priceText) to remove it from that document.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -437,33 +520,61 @@ struct PaywallWatermarkBadge: View {
     var canvasSize: CGSize
     var onClose: () -> Void
 
-    private var layout: DocumentWatermarkLayout {
-        DocumentBranding.layout(for: canvasSize)
+    var body: some View {
+        DiagonalGlassWatermark(onRemove: onClose)
+            .frame(width: canvasSize.width, height: canvasSize.height)
     }
+}
+
+struct DiagonalGlassWatermark: View {
+    var onRemove: (() -> Void)? = nil
 
     var body: some View {
-        ZStack {
-            Text(DocumentBranding.tag)
-                .font(.system(size: layout.fontSize, weight: .semibold))
-                .foregroundStyle(Color.black.opacity(0.2))
-                .shadow(color: .white.opacity(0.85), radius: 0, x: 0, y: 1)
-                .lineLimit(1)
-                .fixedSize()
-                .rotationEffect(.degrees(DocumentBranding.angleDegrees))
-                .position(x: canvasSize.width / 2, y: canvasSize.height / 2)
-                .allowsHitTesting(false)
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.red)
-                    .font(.system(size: max(20, layout.close.width * 0.72)))
-                    .frame(width: layout.close.width, height: layout.close.height)
-                    .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+        ZStack(alignment: .topTrailing) {
+            Canvas { context, size in
+                let fontSize = max(16, min(size.width, size.height) * 0.052)
+                let sample = DocumentBranding.tag
+                let textWidth = CGFloat(sample.count) * fontSize * 0.52
+                let stepX = textWidth + fontSize * 1.3
+                let stepY = fontSize * 3.4
+                let span = hypot(size.width, size.height)
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                context.rotate(by: .degrees(DocumentBranding.angleDegrees))
+                let frost = Text(sample)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.55))
+                let tint = Text(sample)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(Color.black.opacity(0.18))
+                var row = 0
+                var y = -span
+                while y < span {
+                    var x = -span
+                    let shift = row.isMultiple(of: 2) ? 0 : stepX / 2
+                    while x < span {
+                        let point = CGPoint(x: x + shift + textWidth / 2, y: y)
+                        context.draw(frost, at: point, anchor: .center)
+                        context.draw(tint, at: point, anchor: .center)
+                        x += stepX
+                    }
+                    y += stepY
+                    row += 1
+                }
             }
-            .buttonStyle(.plain)
-            .position(x: layout.close.midX, y: layout.close.midY)
-            .accessibilityLabel("Remove watermark")
+            .allowsHitTesting(false)
+
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.red)
+                        .font(.title3)
+                        .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+                }
+                .buttonStyle(.plain)
+                .padding(12)
+                .accessibilityLabel("Remove watermark")
+            }
         }
-        .frame(width: canvasSize.width, height: canvasSize.height)
     }
 }

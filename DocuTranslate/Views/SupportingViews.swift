@@ -272,6 +272,85 @@ struct SavedExportAlert: View {
     }
 }
 
+struct ShareFormatRequest: Identifiable {
+    let id = UUID()
+    let document: TranslatedDocument
+    let images: [UIImage]
+    let password: String?
+}
+
+struct ShareFormatMenu: View {
+    var locksPDF: Bool
+    var onSelect: (ShareFileKind) -> Void
+    var onClose: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Share document")
+                            .font(.title3.weight(.semibold))
+                        Text(locksPDF
+                             ? "PDF is locked with your code. Image files are not locked."
+                             : "Choose how to send this document.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(Color(.systemGray5), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+
+                ForEach(ShareFileKind.allCases) { kind in
+                    Button {
+                        onSelect(kind)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: kind.icon)
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.blue)
+                                .frame(width: 36, height: 36)
+                                .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(kind.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(kind.detail)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 24, y: 8)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
 struct ActivityShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
@@ -315,6 +394,11 @@ struct ScanTranslateView: View {
     @State private var showDocumentEditor = false
     @State private var editorMode: DocumentEditorMode = .edit
     @State private var isExporting = false
+    @State private var caution: PendingDocumentCaution?
+    @State private var readingDocument = false
+    @State private var summaryBriefing: DocumentBriefing?
+    @State private var showAICredits = false
+    @State private var summaryText = ""
 
     var body: some View {
         NavigationStack {
@@ -331,7 +415,7 @@ struct ScanTranslateView: View {
                             ),
                             onSignStamp: {
                                 AppAnalytics.tap("scan_translate_sign")
-                                showSignStampEditor = true
+                                confirmScanTranslationSign()
                             },
                             onEditDocument: {
                                 AppAnalytics.tap("scan_translate_edit")
@@ -344,6 +428,18 @@ struct ScanTranslateView: View {
                                 showDocumentEditor = true
                             }
                         )
+                        Button {
+                            AppAnalytics.tap("scan_translate_ask_assistant")
+                            Task { await openTranslationAssistant(result) }
+                        } label: {
+                            Label("Ask the assistant", systemImage: "sparkles")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Color.purple)
+                                .cornerRadius(14)
+                        }
                         ExportFormatRow(isEnabled: !isExporting) {
                             AppAnalytics.tap("scan_translate_save_history")
                             Task { await exportTranslated(result) }
@@ -416,7 +512,7 @@ struct ScanTranslateView: View {
                 Text(tvm.errorMessage)
             }
             .alert("Sign & Stamp", isPresented: $showSignStampPrompt) {
-                Button("Sign / Stamp", action: AppAnalytics.action("scan_translate_prompt_sign") { showSignStampEditor = true })
+                Button("Sign / Stamp", action: AppAnalytics.action("scan_translate_prompt_sign") { confirmScanTranslationSign() })
                 Button("Not Now", role: .cancel, action: AppAnalytics.action("scan_translate_prompt_later") {})
             } message: {
                 Text("Do you want to add a signature, stamp, or date to this translated document?")
@@ -462,6 +558,73 @@ struct ScanTranslateView: View {
                 }
             }
             .background(AppleTranslationHook())
+            .documentCaution(pending: $caution, isReading: readingDocument)
+            .sheet(isPresented: $showAICredits) {
+                AICreditPaymentSheet(source: "summary")
+            }
+            .sheet(item: $summaryBriefing) { briefing in
+                DocumentSummarySheet(
+                    briefing: briefing,
+                    documentText: summaryText,
+                    pages: vm.session.pages.map(\.displayImage),
+                    onSign: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            confirmScanTranslationSign()
+                        }
+                    },
+                    onStamp: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            showSignStampEditor = true
+                        }
+                    },
+                    onPagesUpdated: { vm.applyRenderedPages($0, signed: true) },
+                    documentID: vm.session.id,
+                    onEdit: {
+                        summaryBriefing = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            editorMode = .edit
+                            showDocumentEditor = true
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private func openTranslationAssistant(_ result: TranslatedDocument) async {
+        guard AICreditStore.shared.hasCredit else {
+            AppAnalytics.log("ai_credit_blocked", ["source": "summary"])
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            showAICredits = true
+            return
+        }
+        readingDocument = true
+        let text = result.briefingText.isEmpty ? await vm.extractAllText() : result.briefingText
+        let briefing = await DocumentBriefingService.shared.prepare(
+            fileName: result.fileName,
+            text: text,
+            images: vm.session.pages.map(\.displayImage),
+            confidential: result.isConfidential
+        )
+        readingDocument = false
+        summaryText = text
+        summaryBriefing = briefing
+    }
+
+    private func confirmScanTranslationSign() {
+        let doc = tvm.translatedDocument ?? tvm.translationResult
+        DocumentActionGuard.confirm(
+            purpose: .sign,
+            fileName: doc?.fileName ?? "Scanned document",
+            text: doc?.briefingText ?? "",
+            images: vm.session.pages.map(\.displayImage),
+            confidential: doc?.isConfidential == true,
+            setReading: { readingDocument = $0 },
+            setCaution: { caution = $0 }
+        ) {
+            showSignStampEditor = true
         }
     }
 
@@ -575,9 +738,11 @@ struct DocumentScannerWrapper: UIViewControllerRepresentable {
 
         func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
             Task { @MainActor in
+                vm.beginImport()
                 for i in 0..<scan.pageCount { await vm.addPage(image: scan.imageOfPage(at: i)) }
                 vm.editorTab = .filters
                 dismiss()
+                await vm.presentImportIntent()
             }
         }
         func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { dismiss() }

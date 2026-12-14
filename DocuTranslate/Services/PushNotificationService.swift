@@ -73,6 +73,25 @@ final class PushNotificationService: NSObject, ObservableObject {
         }
     }
 
+    @MainActor
+    func authorizeForReminders() async -> Bool {
+        await refreshStatus()
+        if isAuthorized { return true }
+        if authorizationStatus == .denied { return false }
+        do {
+            let granted = try await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .badge, .sound])
+            UserDefaults.standard.set(true, forKey: promptedKey)
+            await refreshStatus()
+            if granted {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+            return granted
+        } catch {
+            return false
+        }
+    }
+
     func setEnabled(_ enabled: Bool) {
         if enabled {
             requestAuthorizationIfNeeded(force: true)
@@ -109,7 +128,7 @@ extension PushNotificationService: UNUserNotificationCenterDelegate {
             "foreground": "true",
             "id": notification.request.identifier
         ])
-        completionHandler([.banner, .sound, .badge])
+        completionHandler([.banner, .sound, .badge, .list])
     }
 
     func userNotificationCenter(
@@ -122,7 +141,11 @@ extension PushNotificationService: UNUserNotificationCenterDelegate {
             "id": response.notification.request.identifier,
             "action": response.actionIdentifier
         ])
-        if userInfo["tab"] as? String == "history" {
+        if let id = userInfo["reminderID"] as? String {
+            Task { @MainActor in
+                await DocumentReminderService.shared.beginDelivery(id: id)
+            }
+        } else if userInfo["tab"] as? String == "history" {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .openHistoryTab, object: nil)
             }
@@ -146,4 +169,5 @@ extension PushNotificationService: MessagingDelegate {
 
 extension Notification.Name {
     static let openHistoryTab = Notification.Name("openHistoryTab")
+    static let openRemindersTab = Notification.Name("openRemindersTab")
 }

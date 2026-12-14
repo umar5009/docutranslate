@@ -1468,6 +1468,7 @@ struct DocumentEditorView: View {
         selectedID = element.id
         inspectorExpanded = false
         editTool = .select
+        focusOnNormalizedRect(element.rect)
     }
 
     private func typography(matching field: DetectedFormField?, near rect: CGRect) -> EditorElement? {
@@ -1520,6 +1521,7 @@ struct DocumentEditorView: View {
         selectedID = element.id
         editTool = .select
         pendingField = nil
+        focusOnNormalizedRect(element.rect)
     }
 
     private func toggleCheckbox(_ field: DetectedFormField) {
@@ -1617,6 +1619,7 @@ struct DocumentEditorView: View {
         elements.append(element)
         selectedID = element.id
         editTool = .select
+        focusOnNormalizedRect(element.rect)
     }
 
     private func commitShape(_ canvasRect: CGRect) {
@@ -1634,6 +1637,7 @@ struct DocumentEditorView: View {
         elements.append(element)
         selectedID = element.id
         editTool = .select
+        focusOnNormalizedRect(element.rect)
     }
 
     private func commitRedact(_ canvasRect: CGRect) {
@@ -2246,6 +2250,7 @@ struct DocumentEditorView: View {
             selectedID = element.id
             editTool = .select
             photoItem = nil
+            focusOnNormalizedRect(element.rect)
         }
     }
 

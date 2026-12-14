@@ -19,6 +19,7 @@ class ConvertViewModel: ObservableObject {
     @Published var showError = false
     @Published var errorMessage = ""
     @Published var photoItems: [PhotosPickerItem] = []
+    @Published var showImportIntent = false
 
     private let processor = DocumentProcessor.shared
 
@@ -36,6 +37,7 @@ class ConvertViewModel: ObservableObject {
         fileSize = "—"
         processedDocument = nil
         photoItems = []
+        showImportIntent = false
     }
 
     func loadFile(url: URL) async {
@@ -75,6 +77,13 @@ class ConvertViewModel: ObservableObject {
         selectedFileName = images.count == 1 ? "Photo" : "Photos"
         documentType = .image
         extractedText = (try? await processor.extractText(from: images[0])) ?? ""
+        if images.count > 1 {
+            for image in images.dropFirst().prefix(5) {
+                if let more = try? await processor.extractText(from: image), !more.isEmpty {
+                    extractedText += "\n" + more
+                }
+            }
+        }
         suggestOutputFormat()
     }
 

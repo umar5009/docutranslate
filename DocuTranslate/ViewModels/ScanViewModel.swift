@@ -16,6 +16,8 @@ class ScanViewModel: ObservableObject {
     @Published var showDocumentEditor = false
     @Published var documentEditorMode: DocumentEditorMode = .edit
     @Published var showActionSheet = false
+    @Published var showImportIntent = false
+    @Published var awaitingImportChoice = false
 
     @Published var editingPageIndex: Int?
     @Published var photoPickerItems: [PhotosPickerItem] = []
@@ -23,14 +25,18 @@ class ScanViewModel: ObservableObject {
 
     private let scanner = ScannerService.shared
     private let proc = DocumentProcessor.shared
+    private var cachedExtract: String?
+    private var acknowledgedPageCount = 0
+    private var hasEnteredEditor = false
+    private var offerAssistantAfterCrop = false
 
     // MARK: - Add pages
 
-    func addPage(image: UIImage) async {
+    func addPage(image: UIImage, alreadyFramed: Bool = false) async {
         var page = ScannedPage(originalImage: image)
         var base = image
 
-        if session.perspectiveCorrected, let corners = await scanner.detectDocumentBounds(in: image) {
+        if !alreadyFramed, session.perspectiveCorrected, let corners = await scanner.detectDocumentBounds(in: image) {
             base = scanner.applyPerspectiveCorrection(to: image, corners: corners)
         }
 
@@ -39,22 +45,91 @@ class ScanViewModel: ObservableObject {
         page.wasEnhanced = session.autoEnhance
         session.pages.append(page)
         currentPageIndex = session.pages.count - 1
+        invalidateExtract()
         AppAnalytics.log("document_scanned", ["page_count": session.pages.count])
         persistToHistory(signed: false)
     }
 
+    /// Keeps the scan editor hidden until the edit-or-summary choice is answered.
+    func beginImport() {
+        guard !hasEnteredEditor else { return }
+        awaitingImportChoice = true
+    }
+
+    func revealEditor() {
+        hasEnteredEditor = true
+        awaitingImportChoice = false
+    }
+
+    func openCropEditor(at index: Int? = nil) {
+        let page = index ?? currentPageIndex
+        guard let page, session.pages.indices.contains(page) else { return }
+        currentPageIndex = page
+        editingPageIndex = page
+        showCropEditor = true
+    }
+
+    /// Crops first. The assistant choice is shown after the crop closes, and only then the editor.
+    func revealEditorThenCrop(at index: Int) async {
+        editorTab = .filters
+        if !hasEnteredEditor {
+            awaitingImportChoice = true
+            offerAssistantAfterCrop = true
+        }
+        guard session.pages.indices.contains(index) else {
+            offerAssistantAfterCrop = false
+            if !session.pages.isEmpty { revealEditor() }
+            return
+        }
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        openCropEditor(at: index)
+    }
+
+    func cropEditorDismissed() async {
+        guard offerAssistantAfterCrop else { return }
+        offerAssistantAfterCrop = false
+        await presentImportIntent()
+    }
+
+    func presentImportIntent() async {
+        let count = session.pages.count
+        guard count > acknowledgedPageCount else {
+            if session.pages.isEmpty {
+                awaitingImportChoice = false
+            } else if !hasEnteredEditor {
+                revealEditor()
+            }
+            return
+        }
+        if !hasEnteredEditor {
+            awaitingImportChoice = true
+        }
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        guard session.pages.count >= count else {
+            if !hasEnteredEditor { awaitingImportChoice = false }
+            return
+        }
+        acknowledgedPageCount = session.pages.count
+        showImportIntent = true
+    }
+
     func addFromFile(url: URL) async {
+        beginImport()
+        let start = session.pages.count
         if url.pathExtension.lowercased() == "pdf",
            let pdf = CGPDFDocument(url as CFURL) {
             for i in 1...max(1, pdf.numberOfPages) {
-                if let p = pdf.page(at: i) { await addPage(image: renderPDF(p)) }
+                if let p = pdf.page(at: i) { await addPage(image: renderPDF(p), alreadyFramed: true) }
             }
         } else if let img = UIImage(contentsOfFile: url.path) {
             await addPage(image: img)
         }
+        await revealEditorThenCrop(at: start)
     }
 
     func loadPhotos(from items: [PhotosPickerItem]) async {
+        beginImport()
+        let start = session.pages.count
         for item in items {
             if let data = try? await item.loadTransferable(type: Data.self),
                let img = UIImage(data: data) {
@@ -62,6 +137,7 @@ class ScanViewModel: ObservableObject {
             }
         }
         photoPickerItems = []
+        await revealEditorThenCrop(at: start)
     }
 
     // MARK: - Page ops
@@ -70,23 +146,28 @@ class ScanViewModel: ObservableObject {
         guard idx < session.pages.count else { return }
         session.pages.remove(at: idx)
         currentPageIndex = session.pages.isEmpty ? nil : max(0, min(idx, session.pages.count - 1))
+        invalidateExtract()
+        acknowledgedPageCount = session.pages.count
     }
 
     func rotatePage(at idx: Int) {
         guard idx < session.pages.count else { return }
-        let base = session.pages[idx].displayImage
+        let base = session.pages[idx].baseImage ?? session.pages[idx].originalImage
         let rotated = scanner.rotate(image: base, degrees: 90)
         session.pages[idx].baseImage = rotated
         session.pages[idx].processedImage = processImage(rotated)
+        invalidateExtract()
     }
 
-    func cropPage(at idx: Int, rect: CGRect) {
-        guard idx < session.pages.count else { return }
-        let base = session.pages[idx].displayImage
-        let cropped = scanner.crop(image: base, to: rect)
-        session.pages[idx].baseImage = cropped
-        session.pages[idx].processedImage = processImage(cropped)
-        session.pages[idx].cropRect = rect
+    func cropPage(at idx: Int, corners: [CGPoint]) {
+        guard idx < session.pages.count, corners.count == 4 else { return }
+        let base = session.pages[idx].baseImage ?? session.pages[idx].originalImage
+        let corrected = scanner.applyPerspectiveCorrection(to: base, corners: corners)
+        guard corrected.size.width > 20, corrected.size.height > 20 else { return }
+        session.pages[idx].baseImage = corrected
+        session.pages[idx].processedImage = processImage(corrected)
+        session.pages[idx].renderRevision += 1
+        invalidateExtract()
     }
 
     func enhanceCurrentPage() {
@@ -94,6 +175,7 @@ class ScanViewModel: ObservableObject {
         let base = session.pages[idx].baseImage ?? session.pages[idx].originalImage
         session.pages[idx].processedImage = processImage(base, forceEnhance: true)
         session.pages[idx].wasEnhanced = true
+        invalidateExtract()
     }
 
     func toggleBeforeAfter() {
@@ -106,6 +188,7 @@ class ScanViewModel: ObservableObject {
         }
         next.pages[idx].renderRevision += 1
         session = next
+        invalidateExtract()
     }
 
     // MARK: - Sign & Stamp
@@ -120,6 +203,7 @@ class ScanViewModel: ObservableObject {
                 stamp: stamp
             )
         }
+        invalidateExtract()
     }
 
     // MARK: - Filters
@@ -132,6 +216,7 @@ class ScanViewModel: ObservableObject {
             next.pages[i].renderRevision += 1
         }
         session = next
+        invalidateExtract()
         persistToHistory(signed: signed, images: images, edited: edited)
     }
 
@@ -148,19 +233,26 @@ class ScanViewModel: ObservableObject {
             next.pages[i].renderRevision += 1
         }
         session = next
+        invalidateExtract()
+    }
+
+    private func invalidateExtract() {
+        cachedExtract = nil
     }
 
     private func processImage(_ image: UIImage, forceEnhance: Bool = false) -> UIImage {
-        var result = image
-        if session.autoEnhance || forceEnhance {
-            result = scanner.enhanceDocument(result, strength: session.sharpness)
-        }
-        return scanner.applyFilter(
+        let filtered = scanner.applyFilter(
             session.filter,
-            to: result,
+            to: image,
             brightness: session.brightness,
             contrast: session.contrast
         )
+        // Original stays the untouched page. Other filters are applied first,
+        // then a light sharpen, so the chosen look is not washed out.
+        let shouldSharpen = forceEnhance || (session.autoEnhance && session.filter != .none)
+        guard shouldSharpen else { return filtered }
+        let strength = forceEnhance ? session.sharpness : min(session.sharpness, 0.35)
+        return scanner.enhanceDocument(filtered, strength: strength)
     }
 
     // MARK: - OCR
@@ -176,7 +268,10 @@ class ScanViewModel: ObservableObject {
     }
 
     func extractAllText() async -> String {
-        DocumentPageBreak.join(await extractPageTexts())
+        if let cachedExtract { return cachedExtract }
+        let text = DocumentPageBreak.join(await extractPageTexts())
+        cachedExtract = text
+        return text
     }
 
     // MARK: - Export
@@ -216,7 +311,16 @@ class ScanViewModel: ObservableObject {
         HistoryStore.shared.add(doc, images: pages, signed: signed)
     }
 
-    func clearSession() { session = ScanSession(); currentPageIndex = nil }
+    func clearSession() {
+        session = ScanSession()
+        currentPageIndex = nil
+        cachedExtract = nil
+        acknowledgedPageCount = 0
+        hasEnteredEditor = false
+        offerAssistantAfterCrop = false
+        awaitingImportChoice = false
+        showImportIntent = false
+    }
 
     // MARK: - PDF render helper
 

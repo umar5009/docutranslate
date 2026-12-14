@@ -242,10 +242,10 @@ enum ScanFilter: String, CaseIterable, Identifiable {
 
     /// Clarity-first filters shown first in the scroll list.
     static var clarityFirst: [ScanFilter] {
-        [.document, .highContrast, .textBoost, .cleanScan, .sharpPlus, .enhanced, .scan,
+        [.none, .document, .highContrast, .textBoost, .cleanScan, .sharpPlus, .enhanced, .scan,
          .magicColor, .denoise, .fadedInk, .softLight, .warmTone, .coolTone,
          .blackWhite, .bw2, .grayscale, .inkSaver,
-         .color, .photo, .magazine, .vivid, .newspaper, .nostalgic, .aged, .invert, .none]
+         .color, .photo, .magazine, .vivid, .newspaper, .nostalgic, .aged, .invert]
     }
 }
 
@@ -317,12 +317,13 @@ struct TranslatedDocument: Identifiable, Codable {
     var brandingRemoved: Bool? = nil
     var requiresFaceID: Bool? = nil
     var confidentialFileName: String? = nil
+    var folderID: UUID? = nil
 
     var thumbnail: UIImage? {
         thumbnailData.flatMap { UIImage(data: $0) }
     }
 
-    /// A diagonal watermark. The first three edited, signed, or stamped documents stay clean.
+    /// Bottom watermark. The first processed document stays clean. Later ones keep the badge until it is paid for.
     var showsBrandingTag: Bool {
         BrandingStore.showsPaywallWatermark(for: self)
     }
@@ -343,6 +344,14 @@ struct TranslatedDocument: Identifiable, Codable {
         let pages = DocumentPageBreak.split(originalText)
         return pages.isEmpty ? [originalText] : pages
     }
+}
+
+// MARK: - History folder
+
+struct DocumentFolder: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var createdAt: Date = Date()
 }
 
 // MARK: - Scan Session

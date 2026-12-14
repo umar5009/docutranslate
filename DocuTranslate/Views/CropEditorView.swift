@@ -5,16 +5,17 @@ struct CropEditorView: View {
     let pageIndex: Int
     @Environment(\.dismiss) private var dismiss
 
-    @State private var topLeft     = CGPoint(x: 0.08, y: 0.08)
-    @State private var topRight    = CGPoint(x: 0.92, y: 0.08)
-    @State private var bottomRight = CGPoint(x: 0.92, y: 0.92)
-    @State private var bottomLeft  = CGPoint(x: 0.08, y: 0.92)
+    @State private var topLeft     = CGPoint(x: 0, y: 0)
+    @State private var topRight    = CGPoint(x: 1, y: 0)
+    @State private var bottomRight = CGPoint(x: 1, y: 1)
+    @State private var bottomLeft  = CGPoint(x: 0, y: 1)
 
     @State private var imageSize: CGSize = .zero
     private let handleSize: CGFloat = 26
 
     var image: UIImage {
-        vm.session.pages[pageIndex].displayImage
+        let page = vm.session.pages[pageIndex]
+        return page.baseImage ?? page.originalImage
     }
 
     var body: some View {
@@ -67,6 +68,7 @@ struct CropEditorView: View {
                 }
             }
             .preferredColorScheme(.dark)
+            .task { await autoDetect() }
         }
     }
 
@@ -107,6 +109,7 @@ struct CropEditorView: View {
             cornerHandle(pos: $bottomRight, in: size, corner: .bottomRight)
             cornerHandle(pos: $bottomLeft, in: size, corner: .bottomLeft)
         }
+        .coordinateSpace(name: "crop")
     }
 
     private func cropGridLines(in size: CGSize) -> some View {
@@ -144,11 +147,9 @@ struct CropEditorView: View {
         }
         .position(p)
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("crop"))
                 .onChanged { val in
-                    let newX = (val.location.x / size.width).clamped(to: 0...1)
-                    let newY = (val.location.y / size.height).clamped(to: 0...1)
-                    pos.wrappedValue = CGPoint(x: newX, y: newY)
+                    pos.wrappedValue = imageUnit(from: val.location, in: size)
                 }
         )
     }
@@ -177,8 +178,38 @@ struct CropEditorView: View {
 
     // MARK: - Helpers
 
+    /// The photo is aspect-fit inside the crop screen, so handle positions belong to the photo, not the black bars around it.
+    private func fittedImageRect(in viewSize: CGSize) -> CGRect {
+        let photo = image.size
+        guard photo.width > 0, photo.height > 0, viewSize.width > 0, viewSize.height > 0 else {
+            return CGRect(origin: .zero, size: viewSize)
+        }
+        let scale = min(viewSize.width / photo.width, viewSize.height / photo.height)
+        let width = photo.width * scale
+        let height = photo.height * scale
+        return CGRect(
+            x: (viewSize.width - width) / 2,
+            y: (viewSize.height - height) / 2,
+            width: width,
+            height: height
+        )
+    }
+
     private func point(_ normalized: CGPoint, in size: CGSize) -> CGPoint {
-        CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+        let fitted = fittedImageRect(in: size)
+        return CGPoint(
+            x: fitted.minX + normalized.x * fitted.width,
+            y: fitted.minY + normalized.y * fitted.height
+        )
+    }
+
+    private func imageUnit(from location: CGPoint, in viewSize: CGSize) -> CGPoint {
+        let fitted = fittedImageRect(in: viewSize)
+        guard fitted.width > 0, fitted.height > 0 else { return .zero }
+        return CGPoint(
+            x: ((location.x - fitted.minX) / fitted.width).clamped(to: 0...1),
+            y: ((location.y - fitted.minY) / fitted.height).clamped(to: 0...1)
+        )
     }
 
     private func resetHandles() {
@@ -191,26 +222,30 @@ struct CropEditorView: View {
     }
 
     private func autoDetect() async {
-        let img = vm.session.pages[pageIndex].originalImage
-        if let corners = await ScannerService.shared.detectDocumentBounds(in: img) {
-            let w = img.size.width, h = img.size.height
-            withAnimation {
-                topLeft     = CGPoint(x: corners[0].x / w, y: corners[0].y / h)
-                topRight    = CGPoint(x: corners[1].x / w, y: corners[1].y / h)
-                bottomRight = CGPoint(x: corners[2].x / w, y: corners[2].y / h)
-                bottomLeft  = CGPoint(x: corners[3].x / w, y: corners[3].y / h)
-            }
+        guard vm.session.pages.indices.contains(pageIndex) else { return }
+        let img = image
+        guard let corners = await ScannerService.shared.detectDocumentBounds(in: img), corners.count == 4 else { return }
+        let width = CGFloat(img.cgImage?.width ?? Int(img.size.width))
+        let height = CGFloat(img.cgImage?.height ?? Int(img.size.height))
+        guard width > 1, height > 1 else { return }
+        func unit(_ corner: CGPoint) -> CGPoint {
+            CGPoint(x: min(1, max(0, corner.x / width)), y: min(1, max(0, corner.y / height)))
+        }
+        withAnimation {
+            topLeft = unit(corners[0])
+            topRight = unit(corners[1])
+            bottomRight = unit(corners[2])
+            bottomLeft = unit(corners[3])
         }
     }
 
     private func applyCrop() {
-        let imgSize = image.size
-        let minX = min(topLeft.x, bottomLeft.x) * imgSize.width
-        let minY = min(topLeft.y, topRight.y) * imgSize.height
-        let maxX = max(topRight.x, bottomRight.x) * imgSize.width
-        let maxY = max(bottomLeft.y, bottomRight.y) * imgSize.height
-        let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        vm.cropPage(at: pageIndex, rect: rect)
+        let width = image.size.width * image.scale
+        let height = image.size.height * image.scale
+        let corners = [topLeft, topRight, bottomRight, bottomLeft].map {
+            CGPoint(x: $0.x * width, y: $0.y * height)
+        }
+        vm.cropPage(at: pageIndex, corners: corners)
         dismiss()
     }
 }

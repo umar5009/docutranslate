@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var reviewPrompt = ReviewPromptService.shared
+    @ObservedObject private var reminders = DocumentReminderService.shared
 
     var body: some View {
         TabView(selection: $appState.currentTab) {
@@ -35,6 +36,12 @@ struct ContentView: View {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
                 .tag(AppState.Tab.history)
+
+            RemindersView()
+                .tabItem {
+                    Label("Reminders", systemImage: "bell.fill")
+                }
+                .tag(AppState.Tab.reminders)
 
             SettingsView()
                 .tabItem {
@@ -77,6 +84,23 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openHistoryTab)) { _ in
             appState.currentTab = .history
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openRemindersTab)) { _ in
+            appState.currentTab = .reminders
+        }
+        .fullScreenCover(item: $reminders.prepared) { item in
+            ReminderPreparedView(item: item)
+        }
+        .sheet(item: $reminders.delivery) { item in
+            ReminderDeliverySheet(item: item)
+        }
+        .alert("Reminder", isPresented: Binding(
+            get: { reminders.deliveryError != nil },
+            set: { if !$0 { reminders.deliveryError = nil } }
+        )) {
+            Button("OK", role: .cancel) { reminders.deliveryError = nil }
+        } message: {
+            Text(reminders.deliveryError ?? "")
         }
         .alert("Enjoying DocuTranslate?", isPresented: $reviewPrompt.showAlert) {
             Button("Rate App") {
